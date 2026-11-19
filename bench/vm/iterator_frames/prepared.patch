@@ -1,0 +1,52 @@
+--- a/runtime/vm.cpp
++++ b/runtime/vm.cpp
+@@ -25792,12 +25792,13 @@
+                           selector + " requires a block and no arguments");
+       return SendStatus::Faulted;
+     }
++    PreparedBlockCall prepared;
+     if (effect && receiver.is_map()) {
+       const auto entries = extract_map_entries(frame, receiver);
+       if (!entries)
+         return SendStatus::Faulted;
+       for (const auto &entry : *entries) {
+-        if (!call_block_to_value(frame, block, {entry.key, entry.value}) ||
++        if (!call_prepared_block_to_value(frame, block, {entry.key, entry.value}, &prepared) ||
+             !ensure_lifecycle_access(frame, receiver))
+           return SendStatus::Faulted;
+       }
+@@ -25819,7 +25820,7 @@
+     Value result = Value::null();
+     const auto status = visit_lazy_seq(
+         frame, state, receiver, [&](const Value &item) -> LazySeqVisitStatus {
+-          const auto predicate = call_block_to_value(frame, block, {item});
++          const auto predicate = call_prepared_block_to_value(frame, block, {item}, &prepared);
+           if (!predicate || !ensure_lifecycle_access(frame, receiver) ||
+               !ensure_lifecycle_access(frame, state.source))
+             return LazySeqVisitStatus::Faulted;
+@@ -28733,9 +28734,10 @@
+           } else {
+             accumulator = args[0];
+           }
++          PreparedBlockCall prepared;
+           for (; index < items.size(); ++index) {
+             const std::optional<Value> value =
+-                call_block_to_value(frame, block, {accumulator, items[index]});
++                call_prepared_block_to_value(frame, block, {accumulator, items[index]}, &prepared);
+             if (!value.has_value()) {
+               return SendStatus::Faulted;
+             }
+@@ -29627,11 +29629,12 @@
+           *out = Value::instance(std::move(range));
+           return SendStatus::Matched;
+         }
++        PreparedBlockCall prepared;
+         // Direct repetition needs no index array or range object. Keep the
+         // block invocation/unwind protocol unchanged and generate one index
+         // at a time, including for counts too large to materialize.
+         for (std::int64_t index = 0; index < lhs; ++index) {
+-          if (!call_block_to_value(frame, block, {Value::integer(index)})
++          if (!call_prepared_block_to_value(frame, block, {Value::integer(index)}, &prepared)
+                    .has_value()) {
+             return SendStatus::Faulted;
+           }

@@ -27,3 +27,11 @@ workloads separately.
 times and returns 18. It exercises ownership transfers across RETURN and caller
 register writes. Compare the same optimization level and PGO configuration:
 an improvement in O2 may already be removed by PGO/ThinLTO.
+
+`iterator_frames.s` measures `times`, `for_each`, `for … with_index`,
+`each`, `reduce` and `while` over 200000 integers. Each case warms its call
+sites and checks its sum outside the timed loop. The indexed case adds both
+the yielded value and its ordinal (39999800000). The other checksums are
+19999900000. Run `build/sputnik run bench/vm/iterator_frames.s` from the
+language repository. The [frame study](iterator_frames.md) relates these
+measurements to the callbacks executed by MNIST.

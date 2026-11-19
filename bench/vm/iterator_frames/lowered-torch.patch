@@ -1,0 +1,45 @@
+--- a/src/data/data_loader.s
++++ b/src/data/data_loader.s
+@@ -50,8 +50,11 @@
+       return self
+ 
+     order = @sampler.indices
+-    _batch_count(order.count).times |index|:
++    limit = _batch_count(order.count)
++    index = 0
++    while index < limit:
+       block(_fetch(_indices(order, index)))
++      index += 1
+     self
+ 
+   def _indices(order, index):
+--- a/src/nn/sequential.s
++++ b/src/nn/sequential.s
+@@ -11,7 +11,25 @@
+     @layers.each_with_index |layer, index|:
+       register_module!(index.str, layer)
+ 
+-  def forward(x): @layers.reduce(x) |value, layer|: layer(value)
+-  def forward!(x): @layers.reduce(x) |value, layer|: layer.call!(value)
++  def forward(x):
++    items = @layers.copy
++    n = items.count
++    i = 0
++    value = x
++    while i < n:
++      layer = items[i]
++      value = layer(value)
++      i += 1
++    value
++  def forward!(x):
++    items = @layers.copy
++    n = items.count
++    i = 0
++    value = x
++    while i < n:
++      layer = items[i]
++      value = layer.call!(value)
++      i += 1
++    value
+   def [](index): @layers[index]
+   def count(): @layers.count

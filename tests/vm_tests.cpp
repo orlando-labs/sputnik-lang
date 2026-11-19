@@ -2609,6 +2609,85 @@ void test_bare_non_nullary_member_rejected() {
          "bare access to method requiring arguments should raise ArgumentError");
 }
 
+void test_unary_rest_forwarding() {
+  const auto result = execute_emitted_init(R"SPU(
+class Layer:
+  def call!(*args, **options): forward!(*args, **options)
+  def forward!(*args, **options): forward(*args, **options)
+  def forward(*args, **options): (args, options)
+class Override < Layer:
+  def forward!(x): x + 1
+class Broken < Layer:
+  def forward(x): raise ValueError("from target")
+layer = Layer()
+first = layer.call!(null)
+many = layer.call!(3, 4, flag: true)
+empty = layer.call!()
+f = |x|: x + 10
+sent = layer.call!((&f))
+got = sent[0][0]
+raised = false
+try:
+  Broken().call!(1)
+rescue ValueError:
+  raised = true
+unary_ok = first[0].count == 1 and first[0][0] == null and first[1].empty?
+other_ok = many[0] == (3, 4) and many[1][:flag] and empty[0].empty?
+unary_ok and other_ok and got(5) == 15 and Override().call!(6) == 7 and raised and layer.call!(9)[0][0] == 9
+)SPU");
+  expect(result.ok() && result.value.is_bool() && result.value.as_bool(),
+         "rest forwarding preserves payloads, dispatch, keyword packs and unwind");
+}
+
+void test_guarded_unary_rest_forwarding() {
+  const auto result = execute_emitted_init(R"SPU(
+class Layer:
+  def init():
+    @checks = 0
+    @calls = 0
+    @reject = false
+  def reject!(): @reject = true
+  def stateful?():
+    @checks += 1
+    @reject
+  def checks(): @checks
+  def calls(): @calls
+  def call(*args, **options):
+    if stateful?:
+      raise ValueError("rejected")
+    forward(*args, **options)
+  def forward(*args, **options):
+    @calls += 1
+    (args, options)
+class Override < Layer:
+  def forward(x): x + 1
+class UsesPack < Layer:
+  def call(*args, **options):
+    if args[0] == 42:
+      raise ValueError("observed args")
+    forward(*args, **options)
+layer = Layer()
+one = layer(null)
+more = layer(3, 4, flag: true)
+kw = layer(9, flag: true)
+empty = layer()
+layer.reject!
+failed = false
+observed = false
+try:
+  layer(1)
+rescue ValueError:
+  failed = true
+try:
+  UsesPack()(42)
+rescue ValueError:
+  observed = true
+one[0] == (null,) and one[1].empty? and more[0] == (3, 4) and more[1][:flag] and kw[0] == (9,) and kw[1][:flag] and empty[0].empty? and failed and observed and layer.checks == 5 and layer.calls == 4 and Override()(41) == 42
+)SPU");
+  expect(result.ok() && result.value.is_bool() && result.value.as_bool(),
+         "guarded rest forwarding preserves guard effects, rejection, dispatch and fallback");
+}
+
 void test_bare_default_and_rest_member_calls() {
   const auto captured_literals = execute_emitted_init(
       "bias = 35\n"
@@ -5240,6 +5319,54 @@ void test_runtime_watch_local_storage_replacement() {
          "execution local exposes watch revision");
   expect(x_local->value.is_integer() && x_local->value.as_integer() == 2,
          "execution local exposes unwrapped watched value");
+}
+
+void test_iterator_block_watched_accumulator() {
+  const auto emitted = emit_ok("total = 0\n"
+                               "Kernel.watch(total)\n"
+                               "3.times |i|: total += i\n"
+                               "total\n");
+  sputnik::runtime::RuntimeWorld world(emitted.module);
+  const auto result = world.execute(emitted.module.init.entry_code_id);
+  expect(result.ok() && result.value.is_integer() && result.value.as_integer() == 3,
+         "watched iterator accumulator returns its final value");
+  expect(result.watch_events.size() == 4, "one binding and one write per yield");
+  for (unsigned i = 1; i <= 3; ++i) {
+    const auto &event = result.watch_events[i];
+    expect(event.kind == "watch.write" && event.new_revision == i &&
+               event.new_value.is_integer() &&
+               event.new_value.as_integer() == static_cast<int>(i * (i - 1) / 2),
+           "iterator fallback preserves each observed mutation, including the zero add");
+  }
+}
+
+void test_iterator_block_trace_and_step_budget() {
+  using namespace sputnik::runtime;
+  const auto emitted = emit_ok("def explode(x):\n"
+                               "  raise ValueError(\"index trace\") if x == 21\n"
+                               "  x\n"
+                               "for x with_index i in [10, 20, 30]:\n"
+                               "  explode(x + i)\n");
+  const auto run = [&](std::int64_t budget) {
+    RuntimeVmExecutionContext context;
+    context.step_budget = budget;
+    return execute_runtime_vm(emitted.module, std::move(context),
+                              emitted.module.init.entry_code_id, {},
+                              Value::null(), Value::null());
+  };
+  const auto optimized = run(0), stepped = run(2000);
+  expect(optimized.fault && stepped.fault &&
+             optimized.fault->error_name == "ValueError" &&
+             optimized.fault->trace.size() >= 4 &&
+             optimized.fault->trace_text == stepped.fault->trace_text,
+         "indexed callback preserves adapter and user source positions");
+  const auto sum = emit_ok("total = 0\n100.times |i|: total += i\ntotal\n");
+  RuntimeVmExecutionContext limited;
+  limited.step_budget = 50;
+  const auto exhausted = execute_runtime_vm(sum.module, std::move(limited),
+      sum.module.init.entry_code_id, {}, Value::null(), Value::null());
+  expect(exhausted.fault && exhausted.fault->error_name == "BudgetError",
+         "frameless-eligible integer blocks still consume the macro step budget");
 }
 
 void test_runtime_watch_stream_cursor_and_overflow() {
@@ -13527,6 +13654,8 @@ int main() {
   test_quick_result_nullary_sends();
   test_bare_non_nullary_member_rejected();
   test_bare_default_and_rest_member_calls();
+  test_unary_rest_forwarding();
+  test_guarded_unary_rest_forwarding();
   test_implicit_self_bare_identifier_dispatch();
   test_property_called_as_method_rejected();
   test_dot_call_invokes_member_result();
@@ -13592,6 +13721,8 @@ int main() {
   test_runtime_conditional_assignment();
   test_runtime_conditional_assignment_targets();
   test_runtime_watch_local_storage_replacement();
+  test_iterator_block_watched_accumulator();
+  test_iterator_block_trace_and_step_budget();
   test_runtime_watch_stream_cursor_and_overflow();
   test_runtime_watch_activity_hook_runs_after_publication_and_is_advisory();
   test_runtime_watch_stream_wait_timeout_and_wakeup();

@@ -192,6 +192,17 @@ Current implemented slice:
   `transformed_values`, `merge`, `contains?`, `include?`, `+` / `|` merge
   aliases, `keys`, `values`, and `entries` with insertion-order-preserving
   results and canonical `IndexError` / `KeyError` edge behavior;
+- `any?` and `all?` on `Map`, `HashMap`, `StrictMap`, and `StrictHashMap`
+  in VM and direct native execution. A block receives the key and value as
+  separate arguments in insertion order. Without a block the methods test
+  the truthiness of values. `any?` stops at the first truthy result and
+  `all?` at the first falsy result. On empty maps they return false and true,
+  respectively. Traversal reads the existing entries and preserves a snapshot
+  if the block writes to the same map;
+- `any_key?` and `all_keys?` pass only the key to the block.
+  `any_value?` and `all_values?` pass only the value. Without a block, they
+  test the truthiness of the selected field. They share the ordering,
+  short-circuiting and mutation semantics of `any?` and `all?`;
 - `STD-010` task module runtime-facing surface in `runtime/vm.{h,cpp}` with
   `RuntimeTaskModule::{async,spawn,sync,sleep,yield_current}` and
   `RuntimeTaskHandle` task/strand ids, `wait(timeout)`, non-blocking `result`,

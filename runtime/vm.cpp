@@ -19,6 +19,8 @@
 #include "runtime/notebook_table.h"
 #include "runtime/numeric.h"
 #include "runtime/audio.h"
+#include "runtime/map_entry_snapshot.h"
+#include "runtime/map_predicate.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2463,6 +2465,112 @@ private:
     return copied;
   }
 
+  std::optional<Value>
+  inline_integer_block(const QuickCode &quick, const ClosureValue &closure,
+                       const Value *args,
+                       const RuntimeRunCancellationCheckpoint &cancellation) {
+    std::int64_t regs[kInlineIntegerRegs];
+    for (unsigned i = 0; i < quick.bound_params; ++i) {
+      if (!args[i].is_integer())
+        return std::nullopt;
+      regs[i] = args[i].as_integer();
+    }
+    for (std::size_t pc = 2U * quick.bound_params;
+         pc < quick.instructions.size(); ++pc) {
+      const auto &op = quick.instructions[pc];
+      switch (op.quick_opcode) {
+      case QuickOpcode::BareRead:
+      case QuickOpcode::Move:
+        regs[op.a] = regs[op.b];
+        break;
+      case QuickOpcode::LoadK:
+        regs[op.a] = module_.const_pool[op.b].int_value;
+        break;
+      case QuickOpcode::LoadUpval: {
+        if (op.b >= closure.captures.size())
+          return std::nullopt;
+        Value value = closure.captures[op.b];
+        if (value.is_watch_cell()) {
+          const auto cell = value.as_watch_cell();
+          if (!cell || !cell->try_read_unwatched(&value))
+            return std::nullopt;
+        }
+        if (!value.is_integer())
+          return std::nullopt;
+        regs[op.a] = value.as_integer();
+        break;
+      }
+      case QuickOpcode::SendIAdd:
+        if (!numeric_add_int64(regs[op.b], regs[op.c], numeric_policy_,
+                               &regs[op.a]))
+          return std::nullopt;
+        break;
+      case QuickOpcode::SendISub:
+        if (!numeric_sub_int64(regs[op.b], regs[op.c], numeric_policy_,
+                               &regs[op.a]))
+          return std::nullopt;
+        break;
+      case QuickOpcode::SendIMul:
+        if (!numeric_mul_int64(regs[op.b], regs[op.c], numeric_policy_,
+                               &regs[op.a]))
+          return std::nullopt;
+        break;
+      case QuickOpcode::StoreUpval: {
+        if (op.a >= closure.captures.size() ||
+            !closure.captures[op.a].is_watch_cell() || cancellation.requested())
+          return std::nullopt;
+        const auto cell = closure.captures[op.a].as_watch_cell();
+        if (!cell || !cell->try_write_unwatched_integer(regs[op.b]))
+          return std::nullopt;
+        return Value::integer(regs[op.b]);
+      }
+      case QuickOpcode::CloseUpvalues:
+        break;
+      case QuickOpcode::Return:
+        if (cancellation.requested()) return std::nullopt;
+        return Value::integer(regs[op.a]);
+      default:
+        return std::nullopt;
+      }
+    }
+    return std::nullopt;
+  }
+
+  // The adapter's two captures are compiler-owned snapshots. Guard the inner
+  // target and arity before advancing the ordinal. A declined guard must
+  // leave the adapter at its original entry with no visible changes.
+  bool prepare_indexed_yield(PreparedBlockCall &prepared, std::size_t arg_count,
+                             Value *body, Value *index) {
+    const auto &captures = prepared.closure->captures;
+    if (arg_count > 2 || captures.size() != 2 || !captures[0].is_watch_cell() ||
+        !captures[1].is_watch_cell())
+      return false;
+    const auto block_cell = captures[0].as_watch_cell();
+    const auto ordinal_cell = captures[1].as_watch_cell();
+    if (!block_cell || !ordinal_cell || block_cell == ordinal_cell ||
+        !block_cell->try_read_unwatched(body) || !body->is_closure() ||
+        !ordinal_cell->try_read_unwatched(index) || !index->is_integer())
+      return false;
+    const auto inner = body->as_closure();
+    if (!inner)
+      return false;
+    if (!prepared.indexed_body || prepared.indexed_body->closure != inner) {
+      const BcCode *code = lookup_code(inner->code_id);
+      // CALL_SPREAD also supports native/method/defaulted targets. Keep its
+      // normal binder and diagnostics for all but ordinary positional blocks.
+      if (!code || code->kind != CodeKind::Block ||
+          (code->flags & ~bytecode::kCodeFlagNonlocalReturnBlock) ||
+          code_has_rest_params(code->code_id) ||
+          declared_closure_param_count(*code) > arg_count + 1 ||
+          dispatch_registry().native_package_code_binding(inner->code_id))
+        return false;
+      prepared.indexed_body = std::make_unique<PreparedBlockCall>();
+    }
+    std::int64_t next = 0;
+    return numeric_add_int64(index->as_integer(), 1, numeric_policy_, &next) &&
+           ordinal_cell->try_write_unwatched_integer(next);
+  }
+
   std::optional<Value> call_block_to_value(
       const Frame &frame, const Value &block, const Value *args,
       std::size_t arg_count, PreparedBlockCall *prepared,
@@ -2513,9 +2621,54 @@ private:
       prepared->closure = closure;
       prepared->code = code;
       prepared->arg_count = arg_count;
+      prepared->rest_index = rest_param_index_for_code(code->code_id);
+      prepared->retain_captures = std::all_of(
+          closure->captures.begin(), closure->captures.end(),
+          [](const Value &capture) { return capture.is_watch_cell(); });
+      if (code->kind == CodeKind::Block &&
+          !kw_rest_param_index_for_code(code->code_id)) {
+        const auto &candidate = quick_code_for(*code);
+        if (!prepared->rest_index ||
+            (*prepared->rest_index == 0 && candidate.indexed_adapter))
+          prepared->quick = &candidate;
+      }
     } else if (prepared != nullptr && prepared->arg_count != arg_count) {
       set_fault(frame, "VMError", "prepared block argument count changed");
       return std::nullopt;
+    }
+
+    const auto &cancellation = current_runtime_run_cancel_checkpoint();
+    const QuickCode *quick = prepared ? prepared->quick : nullptr;
+    if (state_->step_budget_enabled || run_cancellation_unwinding_ ||
+        cancellation.requested())
+      quick = nullptr;
+    std::size_t entry_pc = 0;
+    bool forward = false;
+    if (quick && !prepared->rest_index && arg_count >= quick->bound_params) {
+      // The incoming arguments already occupy the slots these pairs bind.
+      // A watch cell must still execute the observable read/write pair.
+      while (entry_pc / 2 < quick->bound_params &&
+             !args[entry_pc / 2].is_watch_cell())
+        entry_pc += 2;
+      if (quick->inline_integer_body && entry_pc == 2U * quick->bound_params) {
+        if (auto value =
+                inline_integer_block(*quick, *closure, args, cancellation))
+          return value;
+      }
+      if (!quick->forward_arg_regs.empty() &&
+          quick->forward_arg_regs.size() == arg_count &&
+          entry_pc == 2U * quick->bound_params) {
+        forward = true;
+        for (std::size_t i = 0; i < arg_count; ++i) {
+          if (quick->forward_arg_regs[i] != i &&
+              (args[i].is_closure() || args[i].is_native_function())) {
+            forward = false;
+            break;
+          }
+        }
+        if (forward)
+          entry_pc = quick->instructions.size() - 3;
+      }
     }
 
     // The intrinsic is already executing inside this Vm, so run the block on
@@ -2527,47 +2680,47 @@ private:
     const Frame *caller_frame =
         caller_depth == 0U ? nullptr : &frames_.back();
     std::optional<Value> result;
+    Value indexed_body, ordinal;
+    const bool indexed =
+        quick && quick->indexed_adapter &&
+        prepare_indexed_yield(*prepared, arg_count, &indexed_body, &ordinal);
     if (prepared == nullptr) {
       push_frame_from_args(*code, args, arg_count, closure->captures,
                            closure->self, Value::null(), std::nullopt,
                            closure->nonlocal_return_target);
     } else {
+      const auto register_count = indexed ? arg_count : code->reg_count;
+      if (prepared->frame && prepared->frame->regs.size() != register_count)
+        recycle_frame(std::move(prepared->frame));
       if (prepared->frame == nullptr) {
-        prepared->frame = acquire_frame(*code);
+        prepared->frame =
+            acquire_frame(*code, indexed ? std::optional<std::size_t>(arg_count)
+                                         : std::nullopt);
         initialize_nonlocal_return_target(
             *prepared->frame, *code, closure->nonlocal_return_target);
         prepared->frame->captures = closure->captures;
         prepared->frame->self = closure->self;
+      } else if (!prepared->retain_captures) {
+        // STORE_UPVAL on a non-cell updates only the current activation.
+        prepared->frame->captures = closure->captures;
       }
       Frame &block_frame = *prepared->frame;
-      const std::optional<std::uint32_t> rest_index =
-          rest_param_index_for_code(code->code_id);
-      const std::size_t fixed_count =
-          rest_index.has_value()
-              ? std::min<std::size_t>(*rest_index, arg_count)
-              : arg_count;
-      for (std::size_t i = 0;
-           i < fixed_count && i < block_frame.regs.size(); ++i) {
-        block_frame.regs[i] = args[i];
-        block_frame.initialized[i] = 1U;
-        sync_integer_reg_from_value(block_frame,
-                                    static_cast<std::uint32_t>(i),
-                                    block_frame.regs[i]);
-      }
-      if (rest_index.has_value() &&
-          static_cast<std::size_t>(*rest_index) < block_frame.regs.size()) {
-        const std::size_t k = *rest_index;
-        std::vector<Value> rest_items;
-        if (arg_count > k) {
-          rest_items.assign(args + k, args + arg_count);
+      block_frame.pc = entry_pc;
+      if (indexed) {
+        // Logical caller for backtraces and nonlocal control. The synthetic
+        // rest tuple never escapes this adapter. Keep its elements as GC
+        // roots while the user block runs. This marker has no integer sidecars.
+        block_frame.pc = 7;
+        block_frame.active_call_pc = 7;
+        for (std::size_t i = 0; i < arg_count; ++i) {
+          block_frame.regs[i] = args[i];
+          block_frame.initialized[i] = 1;
         }
-        block_frame.regs[k] = make_tuple_value(std::move(rest_items));
-        block_frame.initialized[k] = 1U;
-        sync_integer_reg_from_value(block_frame,
-                                    static_cast<std::uint32_t>(k),
-                                    block_frame.regs[k]);
+      } else {
+        bind_positional_registers(block_frame, args, arg_count,
+                                  prepared->rest_index,
+                                  forward ? &quick->forward_arg_regs : nullptr);
       }
-      seed_empty_kw_rest(block_frame, code->code_id);
       frames_.push_back(std::move(prepared->frame));
     }
     Frame *root_block = &frames_[caller_depth];
@@ -2577,10 +2730,29 @@ private:
     }
 
     try {
+      if (indexed) {
+        Value yielded[3];
+        for (std::size_t i = 0; i < arg_count; ++i)
+          yielded[i] = args[i];
+        yielded[arg_count] = ordinal;
+        auto value =
+            call_block_to_value(*root_block, indexed_body, yielded,
+                                arg_count + 1, prepared->indexed_body.get());
+        if (value) {
+          root_block->active_call_pc.reset();
+          root_block->pc = 8;
+          if (current_runtime_run_cancel_checkpoint().requested()) {
+            // Materialize the epilogue for ordinary cancellation delivery.
+            root_block->regs.resize(code->reg_count);
+            write_reg(*root_block, 6, std::move(*value));
+          } else {
+            finish_return(*root_block, std::move(*value));
+          }
+        }
+      }
       // Stop when the root block returns normally or when dynamic control
       // removes it. A parent rescue/catch may immediately push a handler above
       // the caller, so stack depth alone is not a sufficient boundary.
-      const auto &cancellation = current_runtime_run_cancel_checkpoint();
       while (fault_ == std::nullopt && frames_.size() > caller_depth &&
              &frames_[caller_depth] == root_block) {
         step(cancellation);
@@ -4284,6 +4456,22 @@ private:
     std::int64_t imm = 0;
 
     switch (insn.opcode) {
+    case Opcode::Call: {
+      std::uint32_t site = 0;
+      if (insn.operands.size() == 6U && quick_operand_u32(insn, 0, &a) &&
+          quick_operand_u32(insn, 1, &b) &&
+          quick_operand_reg_equals(insn, 2, 0) &&
+          quick_operand_reg_equals(insn, 3, 0) &&
+          (insn.operands[4].value == -1 ||
+           insn.operands[4].value == UINT32_MAX) &&
+          quick_operand_u32(insn, 5, &site) &&
+          site < code.call_site_table.size() &&
+          (code.call_site_table[site].flags &
+           bytecode::kCallSiteFlagBareIdentifier)) {
+        out.quick_opcode = QuickOpcode::BareRead;
+      }
+      break;
+    }
     case Opcode::LoadK:
       if (quick_operand_u32(insn, 0, &a) && quick_operand_u32(insn, 1, &b)) {
         out.quick_opcode = QuickOpcode::LoadK;
@@ -4610,6 +4798,9 @@ private:
           out.quick_opcode = QuickOpcode::SendSeqAny;
         } else if (collection_selector == "none?") {
           out.quick_opcode = QuickOpcode::SendSeqNone;
+        } else if (const auto predicate = map_predicate_for(collection_selector)) {
+          out.quick_opcode = QuickOpcode::SendMapPredicate;
+          imm = static_cast<std::int64_t>(*predicate);
         }
         break;
       }
@@ -4744,6 +4935,207 @@ private:
     return out;
   }
 
+  // Match the rest-forwarding wrapper emitted by HIR index_iterator_block.
+  // Test the complete data flow, including spread kinds, before bypassing it.
+  static bool is_indexed_adapter(const BcModule &module, const BcCode &code,
+                                 const QuickCode &quick) {
+    if (code.flags != bytecode::kCodeFlagRestParam || code.reg_count != 8 ||
+        code.capture_layout.size() != 2 || code.instructions.size() != 10)
+      return false;
+    for (const auto &capture : code.capture_layout) {
+      if (capture.source_kind_str_id >= module.strings.size() ||
+          module.strings[capture.source_kind_str_id] != "value")
+        return false;
+    }
+    const auto &q = quick.instructions;
+    const auto &spread = code.instructions[7];
+    const auto matches = [&](unsigned pc, QuickOpcode op, unsigned a,
+                             unsigned b) {
+      return q[pc].quick_opcode == op && q[pc].a == a && q[pc].b == b;
+    };
+    return matches(0, QuickOpcode::LoadUpval, 2, 1) &&
+           matches(1, QuickOpcode::Move, 1, 2) &&
+           matches(2, QuickOpcode::LoadUpval, 4, 1) &&
+           q[3].quick_opcode == QuickOpcode::LoadK && q[3].a == 5 &&
+           q[3].b < module.const_pool.size() &&
+           module.const_pool[q[3].b].kind == ConstantKind::Integer &&
+           module.const_pool[q[3].b].int_value == 1 &&
+           matches(4, QuickOpcode::SendIAdd, 3, 4) && q[4].c == 5 &&
+           matches(5, QuickOpcode::StoreUpval, 1, 3) &&
+           matches(6, QuickOpcode::LoadUpval, 7, 0) &&
+           spread.opcode == Opcode::CallSpread &&
+           spread.operands.size() == 10 &&
+           quick_operand_reg_equals(spread, 0, 6) &&
+           quick_operand_reg_equals(spread, 1, 7) &&
+           quick_operand_reg_equals(spread, 2, 2) &&
+           quick_operand_reg_equals(spread, 3,
+                                    bytecode::kSpreadOperandExpand) &&
+           quick_operand_reg_equals(spread, 4, 0) &&
+           quick_operand_reg_equals(spread, 5, bytecode::kSpreadOperandValue) &&
+           quick_operand_reg_equals(spread, 6, 1) &&
+           quick_operand_reg_equals(spread, 7, 0) &&
+           (spread.operands[8].value == -1 ||
+            spread.operands[8].value == UINT32_MAX) &&
+           q[8].quick_opcode == QuickOpcode::CloseUpvalues &&
+           q[9].quick_opcode == QuickOpcode::Return && q[9].a == 6;
+  }
+
+  // For |x, f| f(x) and |x, layer| layer.call!(x), the only work before
+  // the tail dispatch is binding parameters and reading bare identifiers.
+  // Bind each incoming value exactly once, directly at its live call operand.
+  static std::vector<std::uint32_t> forward_block_args(const BcCode &code,
+                                                       const QuickCode &quick) {
+    const auto &ops = quick.instructions;
+    const auto start = 2U * quick.bound_params;
+    if (code.flags || quick.bound_params == 0 || ops.size() < start + 4 ||
+        ops.size() > start + quick.bound_params + 3U)
+      return {};
+    const auto tail = ops.size() - 3;
+    const auto &call = code.instructions[tail];
+    if ((call.opcode != Opcode::Call && call.opcode != Opcode::Send) ||
+        ops[tail + 1].quick_opcode != QuickOpcode::CloseUpvalues ||
+        ops.back().quick_opcode != QuickOpcode::Return ||
+        !quick_operand_reg_equals(call, 0, ops.back().a))
+      return {};
+    std::vector<std::uint32_t> regs;
+    for (unsigned i = 0; i < quick.bound_params; ++i)
+      regs.push_back(i);
+    for (auto pc = start; pc < tail; ++pc) {
+      const auto &read = ops[pc];
+      if (read.quick_opcode != QuickOpcode::BareRead || read.b >= regs.size() ||
+          read.a < regs.size() || read.a >= code.reg_count ||
+          regs[read.b] != read.b ||
+          std::find(regs.begin(), regs.end(), read.a) != regs.end() ||
+          quick_instruction_reads_reg(code, call, read.b))
+        return {};
+      regs[read.b] = read.a;
+    }
+    return regs;
+  }
+
+  // A conditional raise may run before forwarding. Keep its instructions,
+  // including dynamic dispatch of the predicate and exception constructor.
+  static bool unary_forward_raise_guard(const BcCode &code, std::size_t tail,
+                                        std::uint32_t argument) {
+    constexpr Opcode guard[] = {Opcode::LoadSelf, Opcode::Send,
+                                Opcode::JumpIfFalse, Opcode::LookupConst,
+                                Opcode::LoadK, Opcode::Call, Opcode::Raise,
+                                Opcode::Jump};
+    if (tail != std::size(guard))
+      return false;
+    for (std::size_t pc = 0; pc < tail; ++pc) {
+      const auto &insn = code.instructions[pc];
+      if (insn.opcode != guard[pc])
+        return false;
+      for (const auto reg : {0U, 1U, argument}) {
+        if (quick_instruction_reads_reg(code, insn, reg) ||
+            quick_instruction_writes_reg(insn, reg))
+          return false;
+      }
+    }
+    return quick_operand_reg_equals(code.instructions[2], 1, tail) &&
+           quick_operand_reg_equals(code.instructions[7], 0, tail);
+  }
+
+  // Match the complete forwarding tail. Its only reads of the rest packs are
+  // the two operands of SEND_SPREAD. Preserve the selector and cache site.
+  static std::unique_ptr<UnaryForward>
+  unary_forward_body(const BcCode &code, const QuickCode &quick) {
+    const auto &q = quick.instructions;
+    if (code.kind != CodeKind::Method || code.flags ||
+        (q.size() != 6 && q.size() != 14) || !code.capture_layout.empty() ||
+        !code.handler_table.empty())
+      return nullptr;
+    const auto tail = q.size() - 6;
+    const auto receiver = q[tail].a;
+    const auto argument = q[tail + 1].a;
+    const auto keywords = q[tail + 2].a;
+    const auto result = q.back().a;
+    if (q[tail].quick_opcode != QuickOpcode::LoadSelf ||
+        q[tail + 1].quick_opcode != QuickOpcode::BareRead ||
+        q[tail + 1].b != 0 ||
+        q[tail + 2].quick_opcode != QuickOpcode::BareRead ||
+        q[tail + 2].b != 1 ||
+        q[tail + 4].quick_opcode != QuickOpcode::CloseUpvalues ||
+        q.back().quick_opcode != QuickOpcode::Return)
+      return nullptr;
+    if (receiver < 2 || receiver >= code.reg_count ||
+        argument < 2 || argument >= code.reg_count ||
+        keywords < 2 || keywords >= code.reg_count ||
+        result < 2 || result >= code.reg_count ||
+        receiver == argument || receiver == keywords || argument == keywords ||
+        (tail && !unary_forward_raise_guard(code, tail, argument)))
+      return nullptr;
+    const auto &spread = code.instructions[tail + 3];
+    const auto &o = spread.operands;
+    if (spread.opcode != Opcode::SendSpread || o.size() != 12 ||
+        o[0].value != result || o[1].value != receiver || o[3].value != 1 ||
+        o[4].value != bytecode::kSpreadOperandExpand || o[5].value != argument ||
+        o[6].value != 1 || o[7].value != bytecode::kSpreadOperandExpand ||
+        o[9].value != keywords || (o[10].value != -1 && o[10].value != UINT32_MAX))
+      return nullptr;
+    return std::make_unique<UnaryForward>(UnaryForward{
+        {Opcode::Send, {o[0], o[1], o[2], o[3], o[5], {0}, o[10], o[11]}},
+        receiver, argument, tail != 0});
+  }
+
+  static constexpr unsigned kInlineIntegerRegs = 16;
+
+  // Prove initialization and bounds once. All instructions before the
+  // optional final capture store are side-effect-free for integer operands.
+  // Any failed type, watch or overflow guard can restart in the interpreter.
+  static bool is_inline_integer_body(const BcModule &module, const BcCode &code,
+                                     const QuickCode &quick) {
+    const auto &ops = quick.instructions;
+    if (code.flags || code.reg_count > kInlineIntegerRegs || ops.size() > 32 ||
+        ops.empty() || ops.back().quick_opcode != QuickOpcode::Return)
+      return false;
+    unsigned defined = (1U << quick.bound_params) - 1U;
+    const auto ready = [&](unsigned r) {
+      return r < code.reg_count && (defined & (1U << r));
+    };
+    for (size_t pc = 2U * quick.bound_params; pc < ops.size(); ++pc) {
+      const QuickInsn &op = ops[pc];
+      switch (op.quick_opcode) {
+      case QuickOpcode::BareRead:
+      case QuickOpcode::Move:
+        if (!ready(op.b))
+          return false;
+        break;
+      case QuickOpcode::LoadUpval:
+        if (op.b >= code.capture_layout.size())
+          return false;
+        break;
+      case QuickOpcode::LoadK:
+        if (op.b >= module.const_pool.size() ||
+            module.const_pool[op.b].kind != ConstantKind::Integer)
+          return false;
+        break;
+      case QuickOpcode::SendIAdd:
+      case QuickOpcode::SendISub:
+      case QuickOpcode::SendIMul:
+        if (!ready(op.b) || !ready(op.c))
+          return false;
+        break;
+      case QuickOpcode::StoreUpval:
+        return op.a < code.capture_layout.size() && ready(op.b) &&
+               pc + 3 == ops.size() &&
+               ops[pc + 1].quick_opcode == QuickOpcode::CloseUpvalues &&
+               ops.back().a == op.b;
+      case QuickOpcode::CloseUpvalues:
+        continue;
+      case QuickOpcode::Return:
+        return pc + 1 == ops.size() && ready(op.a);
+      default:
+        return false;
+      }
+      if (op.a >= code.reg_count)
+        return false;
+      defined |= 1U << op.a;
+    }
+    return false;
+  }
+
   static QuickCode build_quick_code(const BcModule &module,
                                     const BcCode &code) {
     QuickCode quick;
@@ -4783,6 +5175,30 @@ private:
       compare.c = branch.b;
     }
 
+    quick.unary_forward = unary_forward_body(code, quick);
+    if (quick.unary_forward && quick.unary_forward->guarded) {
+      quick.instructions[quick.instructions.size() - 5].quick_opcode =
+          QuickOpcode::ForwardedRestRead;
+    }
+    if (code.kind == CodeKind::Block && code.handler_table.empty()) {
+      for (std::size_t pc = 0; pc + 1 < code.instructions.size(); pc += 2) {
+        const auto &bind = code.instructions[pc];
+        const auto &commit = code.instructions[pc + 1];
+        const auto arg = quick.bound_params;
+        if (arg >= code.reg_count || bind.opcode != Opcode::PBind ||
+            commit.opcode != Opcode::PCommit ||
+            !quick_operand_reg_equals(bind, 0, arg) ||
+            !quick_operand_reg_equals(bind, 1, arg) ||
+            !quick_operand_reg_equals(commit, 0, arg) ||
+            !quick_operand_reg_equals(commit, 1, 1))
+          break;
+        ++quick.bound_params;
+      }
+      quick.inline_integer_body = is_inline_integer_body(module, code, quick);
+      if (!quick.inline_integer_body)
+        quick.forward_arg_regs = forward_block_args(code, quick);
+      quick.indexed_adapter = is_indexed_adapter(module, code, quick);
+    }
     return quick;
   }
 
@@ -5364,27 +5780,19 @@ private:
     return true;
   }
 
-  void push_frame_from_args(const BcCode &code, const Value *args,
-                            std::size_t arg_count,
-                            const std::vector<Value> &captures, Value self,
-                            Value block,
-                            std::optional<std::uint32_t> caller_result_reg,
-                            std::shared_ptr<NonlocalReturnTarget>
-                                inherited_return_target = nullptr) {
-    std::unique_ptr<Frame> frame_owner = acquire_frame(code);
-    Frame &frame = *frame_owner;
-    initialize_nonlocal_return_target(frame, code,
-                                      std::move(inherited_return_target));
-    const std::optional<std::uint32_t> rest_index =
-        rest_param_index_for_code(code.code_id);
+  void bind_positional_registers(
+      Frame &frame, const Value *args, std::size_t arg_count,
+      std::optional<std::uint32_t> rest_index,
+      const std::vector<std::uint32_t> *arg_regs = nullptr) {
     const std::size_t fixed_count =
         rest_index.has_value() ? std::min<std::size_t>(*rest_index, arg_count)
                                : arg_count;
     for (std::size_t i = 0; i < fixed_count && i < frame.regs.size(); ++i) {
-      frame.regs[i] = args[i];
-      frame.initialized[i] = 1U;
-      sync_integer_reg_from_value(frame, static_cast<std::uint32_t>(i),
-                                  frame.regs[i]);
+      const auto slot =
+          arg_regs ? (*arg_regs)[i] : static_cast<std::uint32_t>(i);
+      frame.regs[slot] = args[i];
+      frame.initialized[slot] = 1U;
+      sync_integer_reg_from_value(frame, slot, frame.regs[slot]);
     }
     if (rest_index.has_value() &&
         static_cast<std::size_t>(*rest_index) < frame.regs.size()) {
@@ -5398,7 +5806,20 @@ private:
       sync_integer_reg_from_value(frame, static_cast<std::uint32_t>(k),
                                   frame.regs[k]);
     }
-    seed_empty_kw_rest(frame, code.code_id);
+    seed_empty_kw_rest(frame, frame.code->code_id);
+  }
+
+  void push_frame_from_args(
+      const BcCode &code, const Value *args, std::size_t arg_count,
+      const std::vector<Value> &captures, Value self, Value block,
+      std::optional<std::uint32_t> caller_result_reg,
+      std::shared_ptr<NonlocalReturnTarget> inherited_return_target = nullptr) {
+    std::unique_ptr<Frame> frame_owner = acquire_frame(code);
+    Frame &frame = *frame_owner;
+    initialize_nonlocal_return_target(frame, code,
+                                      std::move(inherited_return_target));
+    bind_positional_registers(frame, args, arg_count,
+                              rest_param_index_for_code(code.code_id));
     frame.captures = captures;
     frame.self = std::move(self);
     frame.block = std::move(block);
@@ -5528,7 +5949,9 @@ private:
     return true;
   }
 
-  std::unique_ptr<Frame> acquire_frame(const BcCode &code) {
+  std::unique_ptr<Frame>
+  acquire_frame(const BcCode &code,
+                std::optional<std::size_t> root_slots = std::nullopt) {
     std::unique_ptr<Frame> frame;
     auto found = frame_pool_.find(code.code_id);
     if (found != frame_pool_.end() && !found->second.empty()) {
@@ -5545,17 +5968,19 @@ private:
     // Recycled frames establish this invariant before entering the pool; set
     // it defensively for newly allocated and differently sized frames too.
     frame->has_watch_registers = false;
-    if (frame->regs.size() != code.reg_count) {
-      frame->regs.assign(code.reg_count, Value::null());
+    const auto reg_count = root_slots.value_or(code.reg_count);
+    const auto int_count = root_slots ? 0 : reg_count;
+    if (frame->regs.size() != reg_count) {
+      frame->regs.assign(reg_count, Value::null());
     }
-    if (frame->initialized.size() != code.reg_count) {
-      frame->initialized.assign(code.reg_count, 0U);
+    if (frame->initialized.size() != reg_count) {
+      frame->initialized.assign(reg_count, 0U);
     }
-    if (frame->int64_regs.size() != code.reg_count) {
-      frame->int64_regs.assign(code.reg_count, 0);
+    if (frame->int64_regs.size() != int_count) {
+      frame->int64_regs.assign(int_count, 0);
     }
-    if (frame->int_valid.size() != code.reg_count) {
-      frame->int_valid.assign(code.reg_count, 0U);
+    if (frame->int_valid.size() != int_count) {
+      frame->int_valid.assign(int_count, 0U);
     }
     // recycle_frame establishes the complete clean-frame invariant before a
     // frame enters this per-code pool. A newly allocated Frame has the same
@@ -5610,6 +6035,7 @@ private:
     const std::uint32_t code_id = frame->code->code_id;
     frame->code = nullptr;
     frame->quick_code = nullptr;
+    frame->unary_forward = false;
     frame->pc = 0;
     // Keep register-buffer capacity, not request-owned object graphs. Every
     // initialized boxed register must release its Value before the frame sits
@@ -9105,10 +9531,12 @@ private:
         }
         return make_list_value(std::move(pairs));
       }
+      PreparedBlockCall prepared;
       for (std::size_t i = 0; i < items.size(); ++i) {
-        const std::optional<Value> result = call_block_to_value(
+        const std::optional<Value> result = call_prepared_block_to_value(
             frame, block,
-            {items[i], Value::integer(static_cast<std::int64_t>(i))});
+            {items[i], Value::integer(static_cast<std::int64_t>(i))},
+            &prepared);
         if (!result.has_value()) {
           return std::nullopt;
         }
@@ -13820,6 +14248,32 @@ private:
       if (simple_status != FastSendStatus::NotHandled) {
         return simple_status == FastSendStatus::Matched;
       }
+    }
+
+    if (method.params.size() == 2 && method.params[0].flags == bytecode::kMethodParamFlagRest &&
+        method.params[1].flags == bytecode::kMethodParamFlagKwRest &&
+        pos_args.size() == 1 && kw_args.empty() && block.is_null() &&
+        method.flags == kMethodFlagInstance && !after_init_pending && !return_override &&
+        no_suspend_label.empty() && method.clause_table.empty() &&
+        method.auto_assign_desc.empty() && method.type_hook_ids.empty() &&
+        method.default_thunk_ids.empty() && !state_->step_budget_enabled &&
+        !pos_args[0].is_watch_cell() && quick_code_for(*code).unary_forward) {
+      auto callee = acquire_frame(*code);
+      const auto &forward = *callee->quick_code->unary_forward;
+      initialize_nonlocal_return_target(*callee, *code, nullptr);
+      callee->self = std::move(self);
+      callee->caller_result_reg = caller_result_reg;
+      // The physical frame, source PC and ordinary dynamic SEND survive a
+      // raise or suspension. Its operand slots own the receiver and argument.
+      write_reg(*callee, forward.argument, pos_args.front());
+      if (!forward.guarded) {
+        write_reg(*callee, forward.receiver, callee->self);
+        callee->pc = 3;
+      }
+      callee->unary_forward = true;
+      caller.active_call_pc = static_cast<std::uint32_t>(caller.pc++);
+      frames_.push_back(std::move(callee));
+      return true;
     }
 
     std::vector<bytecode::MethodParamEntry> params;
@@ -25250,6 +25704,7 @@ private:
         return SendStatus::Matched;
       }
       const MapEntry first = map->entries.front();
+      MapEntrySnapshot<MapEntry>::before_write(map->entries);
       map->entries.erase(map->entries.begin());
       map_value_rebuild_index(map.get());
       *out = make_tuple_value({first.key, first.value});
@@ -25792,12 +26247,14 @@ private:
                           selector + " requires a block and no arguments");
       return SendStatus::Faulted;
     }
+    PreparedBlockCall prepared;
     if (effect && receiver.is_map()) {
       const auto entries = extract_map_entries(frame, receiver);
       if (!entries)
         return SendStatus::Faulted;
       for (const auto &entry : *entries) {
-        if (!call_block_to_value(frame, block, {entry.key, entry.value}) ||
+        if (!call_prepared_block_to_value(
+                frame, block, {entry.key, entry.value}, &prepared) ||
             !ensure_lifecycle_access(frame, receiver))
           return SendStatus::Faulted;
       }
@@ -25819,7 +26276,8 @@ private:
     Value result = Value::null();
     const auto status = visit_lazy_seq(
         frame, state, receiver, [&](const Value &item) -> LazySeqVisitStatus {
-          const auto predicate = call_block_to_value(frame, block, {item});
+          const auto predicate =
+              call_prepared_block_to_value(frame, block, {item}, &prepared);
           if (!predicate || !ensure_lifecycle_access(frame, receiver) ||
               !ensure_lifecycle_access(frame, state.source))
             return LazySeqVisitStatus::Faulted;
@@ -27393,6 +27851,9 @@ private:
         (receiver.is_list() || receiver.is_tuple() || receiver.is_set() ||
          receiver.is_map()) &&
         collection_selector == "freeze";
+    const auto map_test = receiver.is_map()
+                              ? map_predicate_for(collection_selector_text)
+                              : std::nullopt;
     const bool builtin_selector =
         selector_in({"==", "===", "!="}) ||
         ((receiver.is_list() || receiver.is_tuple() || receiver.is_set()) &&
@@ -27400,7 +27861,7 @@ private:
         (receiver.is_list() && collection_selector == "[]=") ||
         list_mutation_selector || map_mutation_selector ||
         set_mutation_selector || data_path_selector || collection_copy_selector ||
-        collection_freeze_selector ||
+        collection_freeze_selector || map_test.has_value() ||
         (receiver_is_range && range_collection_selector) ||
         (receiver_is_lazy_seq && lazy_seq_collection_selector) ||
         (receiver.is_map() && collection_selector_in({"empty?",
@@ -28035,6 +28496,7 @@ private:
                                             "reduce all items")) {
           return SendStatus::Faulted;
         }
+        PreparedBlockCall prepared;
         bool has_accumulator = !args.empty();
         Value accumulator = has_accumulator ? args[0] : Value::null();
         const LazySeqVisitStatus status = visit_lazy_seq(
@@ -28045,8 +28507,8 @@ private:
                 has_accumulator = true;
                 return LazySeqVisitStatus::Continue;
               }
-              const std::optional<Value> value =
-                  call_block_to_value(frame, block, {accumulator, item});
+              const std::optional<Value> value = call_prepared_block_to_value(
+                  frame, block, {accumulator, item}, &prepared);
               if (!value.has_value()) {
                 return LazySeqVisitStatus::Faulted;
               }
@@ -28733,9 +29195,10 @@ private:
           } else {
             accumulator = args[0];
           }
+          PreparedBlockCall prepared;
           for (; index < items.size(); ++index) {
-            const std::optional<Value> value =
-                call_block_to_value(frame, block, {accumulator, items[index]});
+            const std::optional<Value> value = call_prepared_block_to_value(
+                frame, block, {accumulator, items[index]}, &prepared);
             if (!value.has_value()) {
               return SendStatus::Faulted;
             }
@@ -28758,6 +29221,17 @@ private:
       }
       if (!ensure_lifecycle_access(frame, receiver)) {
         return SendStatus::Faulted;
+      }
+      if (map_test.has_value()) {
+        if (!require_arity(0)) {
+          return SendStatus::Faulted;
+        }
+        const auto result = map_predicate(frame, receiver, *map, block, *map_test);
+        if (!result.has_value()) {
+          return SendStatus::Faulted;
+        }
+        *out = Value::boolean(*result);
+        return SendStatus::Matched;
       }
       const bool source_strict = map->strict;
       if (collection_selector == "empty?") {
@@ -29627,11 +30101,13 @@ private:
           *out = Value::instance(std::move(range));
           return SendStatus::Matched;
         }
+        PreparedBlockCall prepared;
         // Direct repetition needs no index array or range object. Keep the
         // block invocation/unwind protocol unchanged and generate one index
         // at a time, including for counts too large to materialize.
         for (std::int64_t index = 0; index < lhs; ++index) {
-          if (!call_block_to_value(frame, block, {Value::integer(index)})
+          if (!call_prepared_block_to_value(frame, block,
+                                            {Value::integer(index)}, &prepared)
                    .has_value()) {
             return SendStatus::Faulted;
           }
@@ -31154,17 +31630,66 @@ private:
     }
   }
 
+  std::optional<bool> map_predicate(const Frame &frame, const Value &receiver,
+                                    const MapValue &map, const Value &block,
+                                    MapPredicate predicate) {
+    const bool all = map_predicate_requires_all(predicate);
+    const auto input = map_predicate_input(predicate);
+    MapEntrySnapshot<MapEntry> snapshot(map.entries);
+    const auto size = map.entries.size();
+    PreparedBlockCall prepared;
+    for (std::size_t i = 0; i < size; ++i) {
+      const MapEntry &entry = snapshot.entries()[i];
+      const Value &projected =
+          input == MapPredicateInput::Key ? entry.key : entry.value;
+      if (block.is_null()) {
+        if (is_truthy(projected) != all)
+          return !all;
+        continue;
+      }
+      const auto result = input == MapPredicateInput::Pair
+          ? call_prepared_block_to_value(frame, block, {entry.key, entry.value},
+                                         &prepared)
+          : call_prepared_block_to_value(frame, block, {projected}, &prepared);
+      if (!result.has_value() || !ensure_lifecycle_access(frame, receiver))
+        return std::nullopt;
+      if (is_truthy(*result) != all)
+        return !all;
+    }
+    return all;
+  }
+
   FastSendStatus
-  step_quick_sequence_block_send(Frame &frame, QuickOpcode opcode,
-                                 std::uint32_t dst, std::uint32_t recv_reg,
-                                 std::uint32_t block_reg) {
-    const Value receiver = read_reg(frame, recv_reg);
-    const Value block = read_reg(frame, block_reg);
+  step_quick_sequence_block_send(Frame &frame, const QuickInsn &quick) {
+    const auto opcode = quick.quick_opcode;
+    const auto dst = quick.a;
+    const Value receiver = read_reg(frame, quick.b);
+    const Value block = read_reg(frame, quick.c);
     if (fault_.has_value()) {
       return FastSendStatus::Faulted;
     }
     if (!ensure_lifecycle_access(frame, receiver)) {
       return FastSendStatus::Faulted;
+    }
+    if (opcode == QuickOpcode::SendMapPredicate && !receiver.is_map())
+      return FastSendStatus::NotHandled;
+    if (receiver.is_map() && (opcode == QuickOpcode::SendSeqAny ||
+                             opcode == QuickOpcode::SendSeqAll ||
+                             opcode == QuickOpcode::SendMapPredicate)) {
+      const auto map = receiver.as_map();
+      if (map == nullptr) {
+        set_fault(frame, "TypeError", "map value is null");
+        return FastSendStatus::Faulted;
+      }
+      const auto predicate = opcode == QuickOpcode::SendMapPredicate
+                                 ? static_cast<MapPredicate>(quick.imm)
+                                 : (opcode == QuickOpcode::SendSeqAll
+                                        ? MapPredicate::All : MapPredicate::Any);
+      const auto result = map_predicate(frame, receiver, *map, block, predicate);
+      return result.has_value() &&
+                     write_reg_fast_plain(frame, dst, Value::boolean(*result))
+                 ? FastSendStatus::Matched
+                 : FastSendStatus::Faulted;
     }
 
     // Map#each/#map use the same bytecode send shape as sequence iteration,
@@ -32958,6 +33483,13 @@ private:
     }
     if (quick != nullptr) {
       switch (quick->quick_opcode) {
+      case QuickOpcode::ForwardedRestRead:
+        if (frame.unary_forward) {
+          frame.pc += 2;
+          return;
+        }
+        break;
+      case QuickOpcode::BareRead: // guarded in inline iterator bodies
       case QuickOpcode::Fallback:
         break;
       case QuickOpcode::LoadK: {
@@ -33199,9 +33731,10 @@ private:
       case QuickOpcode::SendSeqMap:
       case QuickOpcode::SendSeqAll:
       case QuickOpcode::SendSeqAny:
+      case QuickOpcode::SendMapPredicate:
       case QuickOpcode::SendSeqNone: {
         const FastSendStatus status = step_quick_sequence_block_send(
-            frame, quick->quick_opcode, quick->a, quick->b, quick->c);
+            frame, *quick);
         if (status == FastSendStatus::Faulted) {
           return;
         }
@@ -34577,7 +35110,11 @@ private:
       step_send(frame, insn, true);
       return;
     case Opcode::SendSpread:
-      step_send(frame, insn, false, true);
+      if (frame.unary_forward) {
+        step_send(frame, frame.quick_code->unary_forward->send, false);
+      } else {
+        step_send(frame, insn, false, true);
+      }
       return;
     case Opcode::SendDynSpread:
       step_send(frame, insn, true, true);

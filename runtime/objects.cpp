@@ -1,4 +1,5 @@
 #include "runtime/objects.h"
+#include "runtime/map_entry_snapshot.h"
 
 #include "runtime/heap.h"
 #include "runtime/stdlib_regexp.h"
@@ -634,6 +635,7 @@ void map_value_assign_entries(MapValue *map, std::vector<MapEntry> entries) {
   if (map == nullptr) {
     return;
   }
+  MapEntrySnapshot<MapEntry>::before_write(map->entries);
   map->entries = std::move(entries);
   map_value_rebuild_index(map);
 }
@@ -642,6 +644,7 @@ void map_value_clear_entries(MapValue *map) {
   if (map == nullptr) {
     return;
   }
+  MapEntrySnapshot<MapEntry>::before_write(map->entries);
   map->entries.clear();
   map->name_index.clear();
   map->inline_name_index_size = 0;
@@ -721,6 +724,7 @@ MapEntry *map_value_find_entry(MapValue *map, const Value &lookup_key,
   if (!index.has_value()) {
     return nullptr;
   }
+  MapEntrySnapshot<MapEntry>::before_write(map->entries);
   return &map->entries[*index];
 }
 
@@ -728,6 +732,7 @@ void map_value_upsert_entry(MapValue *map, MapEntry entry) {
   if (map == nullptr) {
     return;
   }
+  MapEntrySnapshot<MapEntry>::before_write(map->entries);
   if (map_entry_uses_name_index(entry, map->strict)) {
     if (!map->name_index.empty()) {
       const auto found = map->name_index.find(entry.symbol_id);

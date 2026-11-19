@@ -249,6 +249,10 @@ public:
                             RuntimeWatchEventSink event_sink = {});
 
   Value read() const;
+  // These operations decline under the cell lock if a dependency or event
+  // would be observable. The interpreter can then enter the ordinary frame.
+  bool try_read_unwatched(Value *out) const;
+  bool try_write_unwatched_integer(std::int64_t value);
   RuntimeWatchWriteResult write(Value value);
   RuntimeWatchCellSnapshot snapshot() const;
   bool watched() const;

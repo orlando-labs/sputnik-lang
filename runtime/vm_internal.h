@@ -139,6 +139,8 @@ enum class QuickOpcode : std::uint8_t {
   LoadNull,
   LoadBool,
   Move,
+  BareRead,
+  ForwardedRestRead,
   LoadSelf,
   LoadBlock,
   GetLast,
@@ -224,6 +226,7 @@ enum class QuickOpcode : std::uint8_t {
   SendSeqMap,
   SendSeqAll,
   SendSeqAny,
+  SendMapPredicate,
   SendSeqNone,
   SendResultOk,
   SendResultErr,
@@ -243,8 +246,21 @@ struct QuickInsn {
   std::int64_t imm = 0;
 };
 
+struct UnaryForward {
+  bytecode::Instruction send;
+  std::uint32_t receiver;
+  std::uint32_t argument;
+  bool guarded;
+};
+
 struct QuickCode {
   std::vector<QuickInsn> instructions;
+  std::uint32_t bound_params = 0;
+  // Nonempty for a tail CALL/SEND whose argument reads can be bound directly.
+  std::vector<std::uint32_t> forward_arg_regs;
+  std::unique_ptr<UnaryForward> unary_forward;
+  bool inline_integer_body = false;
+  bool indexed_adapter = false;
 };
 
 enum class ConstantLookupKind : std::uint8_t {
@@ -378,6 +394,7 @@ struct Frame {
   // set until the frame is cleared. Creation and bulk frame-copy paths raise
   // it explicitly.
   bool has_watch_registers = false;
+  bool unary_forward = false;
   std::vector<Value> captures;
   Value self = Value::null();
   Value block = Value::null();
@@ -438,6 +455,10 @@ struct PreparedBlockCall {
   IntrusivePtr<ClosureValue> closure;
   const bytecode::BcCode *code = nullptr;
   std::size_t arg_count = 0;
+  std::optional<std::uint32_t> rest_index;
+  bool retain_captures = false;
+  const QuickCode *quick = nullptr;
+  std::unique_ptr<PreparedBlockCall> indexed_body;
   std::unique_ptr<Frame> frame;
 
   PreparedBlockCall() = default;

@@ -31,6 +31,8 @@
 #include "runtime/stdlib_registry.h"
 #include "runtime/vm.h"
 
+#include "runtime/map_predicate.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1593,7 +1595,7 @@ bool native_cpp_collection_selector(const std::string &selector,
          ((selector == "each" || selector == "for_each" ||
            selector == "find_with_index" || selector == "each_with_index" ||
            selector == "map" || selector == "select" || selector == "reject" ||
-           selector == "find" || selector == "any?" || selector == "all?" ||
+           selector == "find" || sputnik::runtime::map_predicate_for(selector) ||
            selector == "none?" || selector == "transformed_keys" ||
            selector == "transformed_values") &&
           pos_count == 0U) ||
@@ -2761,7 +2763,7 @@ bool native_cpp_code_supported(const sputnik::bytecode::BcModule &module,
             selector == "transform_keys!" ||
             selector == "transform_values!" || selector == "transformed_keys" ||
             selector == "transformed_values" || selector == "find" ||
-            selector == "any?" || selector == "all?" || selector == "none?" ||
+            sputnik::runtime::map_predicate_for(selector) || selector == "none?" ||
             selector == "times") &&
            pos_count == 0U && kw_count == 0U && !no_block) ||
           (selector == "reduce" && (pos_count == 0U || pos_count == 1U) &&
@@ -7010,7 +7012,7 @@ emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
                        read_reg_expr(static_cast<std::uint32_t>(block_reg)) +
                        ", " + selector_expr + ")");
         }
-      } else if (selector == "any?" || selector == "all?" ||
+      } else if (sputnik::runtime::map_predicate_for(selector) ||
                  selector == "none?") {
         write_reg_stmt(
             dst, "native_sequence_predicate(" + read_reg_expr(recv) + ", " +
@@ -9112,6 +9114,8 @@ build_native_cpp_plan(const RunnableModuleArtifact &artifact,
   out << "#include \"runtime/sputnik_ext.h\"\n";
   out << "#include \"runtime/sputnik_ext_runtime.h\"\n";
   out << "#include \"runtime/native_call_buffer.h\"\n";
+  out << "#include \"runtime/map_entry_snapshot.h\"\n";
+  out << "#include \"runtime/map_predicate.h\"\n";
   out << "#include \"runtime/concurrency.h\"\n";
   out << "#include \"runtime/context.h\"\n";
   out << "#include \"runtime/digest.h\"\n";
@@ -13461,6 +13465,8 @@ static void native_map_store(
 static void native_map_store(NativeMap &map, NativeValue key,
                              NativeValue value) {
   NativeValue normalized = native_normalize_map_key(key);
+  sputnik::runtime::MapEntrySnapshot<
+      std::pair<NativeValue, NativeValue>>::before_write(map.entries);
   const std::optional<std::size_t> key_hash =
       native_map_index_key_hash(normalized, map.strict);
   if (key_hash.has_value() && !map.name_index.empty()) {
@@ -14918,6 +14924,30 @@ static NativeValue native_sequence_higher_order(
 static NativeValue native_sequence_predicate(
     const NativeValue &value, const NativeValue &block_value, bool has_block,
     const std::string &selector) {
+  using namespace sputnik::runtime;
+  const auto predicate = map_predicate_for(selector);
+  if (value.tag == NativeValue::Tag::Map && predicate) {
+    const NativeValue retained = value;
+    const auto &entries = as_map(retained).entries;
+    sputnik::runtime::MapEntrySnapshot<std::pair<NativeValue, NativeValue>>
+        snapshot(entries);
+    const auto size = entries.size();
+    const bool all = map_predicate_requires_all(*predicate);
+    const auto input = map_predicate_input(*predicate);
+    for (std::size_t i = 0; i < size; ++i) {
+      const auto &entry = snapshot.entries()[i];
+      const auto &projected = input == MapPredicateInput::Key
+                                  ? entry.first : entry.second;
+      const bool truthy = !has_block ? native_truthy(projected) :
+          native_truthy(input == MapPredicateInput::Pair
+              ? sputnik_native_call_closure(block_value, {entry.first, entry.second})
+              : sputnik_native_call_closure(block_value, {projected}));
+      if (truthy != all) return NativeValue::boolean(!all);
+    }
+    return NativeValue::boolean(all);
+  }
+  if (predicate && map_predicate_input(*predicate) != MapPredicateInput::Pair)
+    throw NativeBailout();
   bool saw_any = false;
   bool all_match = true;
   bool any_match = false;
@@ -15520,6 +15550,8 @@ static NativeValue native_collection_query(
   }
   if (receiver.tag == NativeValue::Tag::Map) {
     NativeMap &map = as_mutable_map(receiver);
+    using Snapshot = sputnik::runtime::MapEntrySnapshot<
+        std::pair<NativeValue, NativeValue>>;
     if (selector == "delete!") {
       const NativeValue key = native_normalize_map_key(args[0]);
       NativeValue removed = NativeValue::nullv();
@@ -15531,6 +15563,7 @@ static NativeValue native_collection_query(
         else
           kept.push_back(entry);
       }
+      Snapshot::before_write(map.entries);
       map.entries = std::move(kept);
       native_map_rebuild_index(map);
       return removed;
@@ -15538,11 +15571,13 @@ static NativeValue native_collection_query(
     if (selector == "shift!") {
       if (map.entries.empty()) return NativeValue::nullv();
       const auto entry = map.entries.front();
+      Snapshot::before_write(map.entries);
       map.entries.erase(map.entries.begin());
       native_map_rebuild_index(map);
       return NativeValue::tuple({entry.first, entry.second});
     }
     if (selector == "clear!") {
+      Snapshot::before_write(map.entries);
       map.entries.clear();
       native_map_rebuild_index(map);
       return receiver;
@@ -15550,6 +15585,7 @@ static NativeValue native_collection_query(
     if (selector == "replace!") {
       const NativeMap &other = as_map(args[0]);
       native_cycle_write_barrier(receiver, args[0]);
+      Snapshot::before_write(map.entries);
       map.entries.clear();
       for (const auto &entry : other.entries)
         native_map_store(map.entries, entry.first, entry.second, map.strict);
@@ -15560,6 +15596,7 @@ static NativeValue native_collection_query(
       std::vector<std::pair<NativeValue, NativeValue>> kept;
       for (const auto &entry : map.entries)
         if (entry.second.tag != NativeValue::Tag::Null) kept.push_back(entry);
+      Snapshot::before_write(map.entries);
       map.entries = std::move(kept);
       native_map_rebuild_index(map);
       return receiver;
@@ -15587,6 +15624,7 @@ static NativeValue native_collection_query(
             sputnik_native_call_closure(block, {entry.first, entry.second}));
         if (truthy == keep_truthy) kept.push_back(entry);
       }
+      Snapshot::before_write(map.entries);
       map.entries = std::move(kept);
       native_map_rebuild_index(map);
       return receiver;
@@ -15605,6 +15643,7 @@ static NativeValue native_collection_query(
       }
       for (const auto &entry : transformed)
         native_cycle_write_barrier(receiver, {entry.first, entry.second});
+      Snapshot::before_write(map.entries);
       map.entries = std::move(transformed);
       native_map_rebuild_index(map);
       return receiver;
@@ -15622,6 +15661,7 @@ static NativeValue native_collection_query(
       }
       for (const auto &entry : transformed)
         native_cycle_write_barrier(receiver, entry.second);
+      Snapshot::before_write(map.entries);
       map.entries = std::move(transformed);
       native_map_rebuild_index(map);
       return receiver;
@@ -15639,6 +15679,7 @@ static NativeValue native_collection_query(
       }
       for (const auto &entry : transformed)
         native_cycle_write_barrier(receiver, {entry.first, entry.second});
+      Snapshot::before_write(map.entries);
       map.entries = std::move(transformed);
       native_map_rebuild_index(map);
       return receiver;

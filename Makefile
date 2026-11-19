@@ -628,6 +628,11 @@ test: build-tests
 	$(BUILD_DIR)/sputnik native-dump tests/fixtures/native_keyed_collections_core/main.s > $(BUILD_DIR)/native-keyed-collections-core.dump
 	grep -q 'cpp-bytecode-direct-v1 coverage' $(BUILD_DIR)/native-keyed-collections-core.dump
 	grep -q 'mode=direct-native' $(BUILD_DIR)/native-keyed-collections-core.dump
+	$(BUILD_DIR)/sputnik run tests/fixtures/native_map_predicates/main.s > $(BUILD_DIR)/map-predicates-vm.out
+	grep -q '^42$$' $(BUILD_DIR)/map-predicates-vm.out
+	$(BUILD_DIR)/sputnik build tests/fixtures/native_map_predicates/main.s --entry main-only --require-full-native -o $(BUILD_DIR)/native-map-predicates > $(BUILD_DIR)/native-map-predicates-build.json
+	$(BUILD_DIR)/native-map-predicates > $(BUILD_DIR)/native-map-predicates.out
+	grep -q '^42$$' $(BUILD_DIR)/native-map-predicates.out
 	$(BUILD_DIR)/sputnik build tests/fixtures/native_open_protocol_core/main.s --entry main-only --require-full-native -o $(BUILD_DIR)/native-open-protocol-core > $(BUILD_DIR)/native-open-protocol-core-build.json
 	grep -q '"native_full_coverage": true' $(BUILD_DIR)/native-open-protocol-core-build.json
 	$(BUILD_DIR)/native-open-protocol-core > $(BUILD_DIR)/native-open-protocol-core.out

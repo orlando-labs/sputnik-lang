@@ -1,4 +1,5 @@
 #include "bytecode/emitter.h"
+#include "runtime/map_predicate.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -3794,8 +3795,8 @@ std::uint32_t CodeEmitter::compile_send_like(const ast::Expr &expr,
     const bool chainable = selector == "each" || selector == "map" ||
                            selector == "select" || selector == "reject" ||
                            selector == "flat_map" || selector == "reduce" ||
-                           selector == "find" || selector == "any?" ||
-                           selector == "all?" || selector == "take_while" ||
+                           selector == "find" || runtime::map_predicate_for(selector) ||
+                           selector == "take_while" ||
                            selector == "drop_while" ||
                            selector == "transformed" ||
                            selector == "transformed_keys" ||

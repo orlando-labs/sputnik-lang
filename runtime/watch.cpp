@@ -262,6 +262,28 @@ public:
     return value_;
   }
 
+  bool try_read_unwatched(Value *out) const {
+    Value current;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (watched_)
+        return false;
+      current = value_;
+    }
+    *out = std::move(current);
+    return true;
+  }
+
+  bool try_write_unwatched_integer(std::int64_t value) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Releasing a displaced heap value can run a native destructor. Leave
+    // that lifetime boundary to the ordinary STORE_UPVAL and its live frame.
+    if (watched_ || !value_.is_integer())
+      return false;
+    value_ = Value::integer(value);
+    return true;
+  }
+
   RuntimeWatchWriteResult write(Value value) {
     // Keep the state mutation and event-sink invocation in one per-source
     // delivery order. The state mutex is still released before invoking host
@@ -377,6 +399,14 @@ RuntimeWatchCell::RuntimeWatchCell(Value value, std::uint64_t cell_id,
                                    std::move(event_sink))) {}
 
 Value RuntimeWatchCell::read() const { return impl_->read(); }
+
+bool RuntimeWatchCell::try_read_unwatched(Value *out) const {
+  return impl_->try_read_unwatched(out);
+}
+
+bool RuntimeWatchCell::try_write_unwatched_integer(std::int64_t value) {
+  return impl_->try_write_unwatched_integer(value);
+}
 
 RuntimeWatchWriteResult RuntimeWatchCell::write(Value value) {
   return impl_->write(std::move(value));

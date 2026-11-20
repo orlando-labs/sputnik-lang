@@ -491,18 +491,17 @@ bool sputnik_ext_destroy_direct(const SputnikExtDirectOps &ops, void *state,
 void validate_native_leaf_descriptor(const SputnikLeafDescriptor *leaf,
                                      bool blocking) {
   if (leaf == nullptr) return;
-  if (leaf->struct_size != sizeof(SputnikLeafDescriptor) ||
-      (leaf->abi_version != SPUTNIK_LEAF_ABI_VERSION &&
-       leaf->abi_version != SPUTNIK_LEAF_ABI_VERSION_2))
+  if (leaf->struct_size != sizeof(SputnikLeafDescriptor))
     throw std::invalid_argument("incompatible native leaf ABI descriptor");
   const bool supported =
       (leaf->abi_version == SPUTNIK_LEAF_ABI_VERSION &&
        leaf->signature == SPUTNIK_LEAF_HANDLE_INT && leaf->handle_int != nullptr) ||
       (leaf->abi_version == SPUTNIK_LEAF_ABI_VERSION_2 &&
        leaf->signature == SPUTNIK_LEAF_HANDLE_INT_HANDLE &&
-       leaf->handle_int_handle != nullptr);
-  if (!supported || leaf->struct_size != sizeof(SputnikLeafDescriptor) ||
-      leaf->receiver_tag == nullptr || leaf->receiver_tag[0] == '\0' ||
+       leaf->handle_int_handle != nullptr) ||
+      (leaf->abi_version == SPUTNIK_LEAF_ABI_VERSION_3 &&
+       leaf->signature == SPUTNIK_LEAF_EXISTING_HANDLE);
+  if (!supported || leaf->receiver_tag == nullptr || leaf->receiver_tag[0] == '\0' ||
       blocking) {
     throw std::invalid_argument("incompatible native leaf ABI descriptor");
   }
@@ -639,10 +638,28 @@ NativeExtRegistry &NativeExtRegistry::global() {
 
 // ---- bridge helpers (the VM SEND path) ---------------------------------
 
+std::optional<Value> sputnik_ext_try_existing_handle(
+    const SputnikLeafDescriptor *leaf, const Value &arg) {
+  if (leaf == nullptr || leaf->signature != SPUTNIK_LEAF_EXISTING_HANDLE)
+    return std::nullopt;
+  if (!arg.is_foreign_handle())
+    return Value::null();
+  const auto handle = arg.as_foreign_handle();
+  if (handle != nullptr && handle->live && handle->tag == leaf->receiver_tag)
+    return arg;
+  return std::nullopt;
+}
+
 NativeExtCallOutcome sputnik_ext_invoke_free(StdlibHost &host, const void *frame,
                                            const NativeTagRegistry &tags,
                                            SputnikFreeFn fn,
-                                           const std::vector<Value> &args) {
+                                           const std::vector<Value> &args,
+                                           const SputnikLeafDescriptor *leaf) {
+  if (leaf != nullptr && args.size() == 1U) {
+    auto result = sputnik_ext_try_existing_handle(leaf, args[0]);
+    if (result.has_value())
+      return {true, std::move(*result)};
+  }
   SputnikCtx ctx;
   ctx.host = &host;
   ctx.frame = frame;

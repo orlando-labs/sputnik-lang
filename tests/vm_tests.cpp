@@ -2392,6 +2392,37 @@ void test_execute_emitted_keyword_method() {
          "keyword shaping should bind α and materialize β default");
 }
 
+void test_keyword_binding_plan_tracks_shape_and_values() {
+  const auto emitted = emit_ok(
+      "def pack(x, alpha: x + 1, beta: 2): [x, alpha, beta]\n"
+      "def route(x, options): pack(x, **options)\n"
+      "def probe():\n"
+      "  first = route(7, {alpha: 1, beta: 2})\n"
+      "  warm = route(8, {alpha: null, beta: 3})\n"
+      "  reversed = route(9, {beta: 4, alpha: 5})\n"
+      "  fallback = route(10, {beta: 6})\n"
+      "  last = route(12, {beta: 7, alpha: 8})\n"
+      "  first == [7, 1, 2] and warm == [8, null, 3] and "
+      "reversed == [9, 5, 4] and fallback == [10, 11, 6] and "
+      "last == [12, 8, 7]\n"
+      "def invalid():\n"
+      "  route(7, {alpha: 1, beta: 2})\n"
+      "  route(11, {alpha: 8, unknown: 9})\n");
+  const auto *probe = method_by_name(emitted.module, "probe");
+  expect(probe != nullptr, "keyword plan probe method exists");
+  const auto result =
+      sputnik::runtime::execute_code(emitted.module, probe->entry_code_id);
+  expect(result.ok() && result.value.is_bool() && result.value.as_bool(),
+         "a warm keyword call binds fresh values, tracks order, and preserves defaults");
+  const auto *invalid = method_by_name(emitted.module, "invalid");
+  expect(invalid != nullptr, "invalid keyword probe method exists");
+  const auto rejected =
+      sputnik::runtime::execute_code(emitted.module, invalid->entry_code_id);
+  expect(!rejected.ok() && rejected.fault->error_name == "TypeError" &&
+             rejected.fault->message == "unknown keyword argument",
+         "a warm keyword call preserves the unknown keyword diagnostic");
+}
+
 void test_execute_emitted_block_send() {
   const sputnik::bytecode::EmitResult emit_result =
       emit_ok("class Config:\n"
@@ -13663,6 +13694,7 @@ int main() {
   test_execute_emitted_compare_method();
   test_execute_emitted_default_method();
   test_execute_emitted_keyword_method();
+  test_keyword_binding_plan_tracks_shape_and_values();
   test_execute_emitted_block_send();
   test_execute_emitted_properties();
   test_bare_nullary_member_implicit_call();

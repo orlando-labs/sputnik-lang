@@ -146,6 +146,7 @@ typedef SputnikStatus (*SputnikMethodFn)(SputnikCtx *cx, SputnikValue self,
  */
 #define SPUTNIK_LEAF_ABI_VERSION 1u
 #define SPUTNIK_LEAF_ABI_VERSION_2 2u
+#define SPUTNIK_LEAF_ABI_VERSION_3 3u
 typedef struct SputnikLeafFault {
   void *state;
   SputnikStatus (*raise)(void *state, const char *error_class,
@@ -171,7 +172,12 @@ typedef SputnikStatus (*SputnikLeafHandleIntHandleFn)(const void *receiver,
                                                      const SputnikLeafFault *fault);
 typedef enum SputnikLeafSignature {
   SPUTNIK_LEAF_HANDLE_INT = 1,
-  SPUTNIK_LEAF_HANDLE_INT_HANDLE = 2
+  SPUTNIK_LEAF_HANDLE_INT_HANDLE = 2,
+  /* v3: unary free thunk. Return the argument itself for a live handle of
+   * receiver_tag, null for a non-handle. The thunk handles incompatible or
+   * destroyed handles and other call shapes. No leaf callback is needed.
+   * Export <symbol>_sputnik_leaf_v3; older hosts call the ordinary thunk. */
+  SPUTNIK_LEAF_EXISTING_HANDLE = 3
 } SputnikLeafSignature;
 typedef struct SputnikLeafDescriptor {
   uint32_t abi_version;

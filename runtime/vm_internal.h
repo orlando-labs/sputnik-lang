@@ -568,7 +568,11 @@ struct RuntimeState {
   // survive a package hot reload and serve both old and replacement images
   // during the swap. Cache a separate id-indexed view per owned image. Holding
   // the shared module as the key also keeps every pointer in the view valid.
-  using CodeIndex = std::vector<const bytecode::BcCode *>;
+  struct CodeIndexEntry {
+    const bytecode::BcCode *code = nullptr;
+    const bytecode::BcMethod *method = nullptr;
+  };
+  using CodeIndex = std::vector<CodeIndexEntry>;
   struct CodeIndexCache {
     std::mutex mutex;
     std::map<std::shared_ptr<const bytecode::BcModule>,
@@ -1009,9 +1013,15 @@ struct RuntimeState {
       max_code_id = std::max(max_code_id, code.code_id);
     }
     auto index = std::make_shared<CodeIndex>(
-        static_cast<std::size_t>(max_code_id) + 1U, nullptr);
+        static_cast<std::size_t>(max_code_id) + 1U);
     for (const bytecode::BcCode &code : module->code_objects) {
-      (*index)[code.code_id] = &code;
+      (*index)[code.code_id].code = &code;
+    }
+    for (const bytecode::BcMethod &method : module->methods) {
+      if (method.entry_code_id < index->size() &&
+          (*index)[method.entry_code_id].method == nullptr) {
+        (*index)[method.entry_code_id].method = &method;
+      }
     }
     code_index_cache->indices.emplace(module, index);
     if (inserted != nullptr) {

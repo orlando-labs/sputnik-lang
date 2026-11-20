@@ -183,7 +183,12 @@ bool sputnik_ext_destroy_direct(const SputnikExtDirectOps &ops, void *state,
 NativeExtCallOutcome sputnik_ext_invoke_free(StdlibHost &host, const void *frame,
                                            const NativeTagRegistry &tags,
                                            SputnikFreeFn fn,
-                                           const std::vector<Value> &args);
+                                           const std::vector<Value> &args,
+                                           const SputnikLeafDescriptor *leaf = nullptr);
+
+// Return a value for an existing-handle leaf, or decline to the ordinary thunk.
+std::optional<Value> sputnik_ext_try_existing_handle(
+    const SputnikLeafDescriptor *leaf, const Value &arg);
 NativeExtCallOutcome
 sputnik_ext_invoke_method(StdlibHost &host, const void *frame,
                         const NativeTagRegistry &tags, SputnikMethodFn fn,

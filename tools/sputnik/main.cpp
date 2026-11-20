@@ -26665,7 +26665,10 @@ static NativeValue sputnik_native_extension_invoke(
           << "_sputnik_leaf_v1(void) { return nullptr; }\n"
              "extern \"C\" __attribute__((weak, noinline)) "
              "const SputnikLeafDescriptor *" << symbol
-          << "_sputnik_leaf_v2(void) { return nullptr; }\n#endif\n";
+          << "_sputnik_leaf_v2(void) { return nullptr; }\n"
+             "extern \"C\" __attribute__((weak, noinline)) "
+             "const SputnikLeafDescriptor *" << symbol
+          << "_sputnik_leaf_v3(void) { return nullptr; }\n#endif\n";
     };
     const std::vector<std::string> direct_symbols =
         direct_native_symbols(module, native_extensions);
@@ -26685,6 +26688,8 @@ static NativeValue sputnik_native_extension_invoke(
     const auto emit_leaf_sidecar = [&](const std::string &symbol) {
       out << "#if defined(__GNUC__)\n"
              "  package.thunks.back().leaf = " << symbol
+          << "_sputnik_leaf_v3();\n"
+             "  if (package.thunks.back().leaf == nullptr) package.thunks.back().leaf = " << symbol
           << "_sputnik_leaf_v2();\n"
              "  if (package.thunks.back().leaf == nullptr) package.thunks.back().leaf = " << symbol
           << "_sputnik_leaf_v1();\n#endif\n";
@@ -29509,7 +29514,7 @@ std::filesystem::path compile_and_load_native_extensions(
   std::unordered_map<std::string, std::string> logical_to_symbol;
   std::set<std::string> registered_logicals;
   const auto leaf_sidecar = [&](const std::string &symbol) {
-    for (const char *suffix : {"_sputnik_leaf_v2", "_sputnik_leaf_v1"}) {
+    for (const char *suffix : {"_sputnik_leaf_v3", "_sputnik_leaf_v2", "_sputnik_leaf_v1"}) {
       (void)::dlerror();
       void *address = ::dlsym(handle, (symbol + suffix).c_str());
       const char *error = ::dlerror();

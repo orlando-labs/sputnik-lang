@@ -23,6 +23,7 @@
 #include "runtime/map_predicate.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -557,6 +558,24 @@ enum class DirectClosureKind : std::uint8_t {
 struct BoundMethodArg {
   bool present = false;
   Value value = Value::null();
+};
+
+constexpr std::size_t kMaxFixedKeywordArguments = 8;
+
+struct KeywordBindingPlan {
+  std::uint32_t entry_code_id = 0;
+  std::size_t positional_count = 0;
+  std::size_t argument_count = 0;
+  // Index into positional arguments followed by keywords in incoming order.
+  std::array<std::uint8_t, kMaxFixedKeywordArguments> sources{};
+  std::array<std::uint32_t, kMaxFixedKeywordArguments> keyword_ids{};
+};
+
+struct MethodArguments {
+  std::vector<bytecode::MethodParamEntry> params;
+  std::vector<BoundMethodArg> slots;
+  std::array<const Value *, kMaxFixedKeywordArguments> supplied;
+  std::size_t supplied_count = 0;
 };
 
 struct CallPacket {
@@ -5710,7 +5729,7 @@ private:
     if (code_by_id_ == nullptr || code_id >= code_by_id_->size()) {
       return nullptr;
     }
-    return (*code_by_id_)[code_id];
+    return (*code_by_id_)[code_id].code;
   }
 
   // Binds a `**name` keyword-rest parameter to an empty frozen Map on the
@@ -6421,10 +6440,24 @@ private:
     // Native-extension dispatch: a closure over a native-bound code object
     // (e.g. a top-level `native def` invoked as `hash(data)`) routes to its
     // registered C thunk before any fast/direct body evaluation (5c-ii).
-    if (dispatch_registry().native_package_code_binding(closure->code_id) !=
-        nullptr) {
-      const auto *binding =
-          dispatch_registry().native_package_code_binding(closure->code_id);
+    if (const auto *binding =
+            dispatch_registry().native_package_code_binding(closure->code_id)) {
+      if (pos_count == 1U && !binding->method) {
+        const auto *thunk =
+            dispatch_registry().native_package_thunk_descriptor(binding->logical);
+        if (thunk != nullptr && thunk->fn != nullptr && thunk->leaf != nullptr &&
+            thunk->leaf->signature == SPUTNIK_LEAF_EXISTING_HANDLE) {
+          // An unboxed Int is a non-handle, so its companion Value is not needed.
+          const Value arg = args[0].int_valid ? Value::null() : args[0].value;
+          auto result = sputnik_ext_try_existing_handle(thunk->leaf, arg);
+          if (result.has_value()) {
+            if (!write_reg(frame, dst, std::move(*result)))
+              return FastCallStatus::Faulted;
+            ++frame.pc;
+            return FastCallStatus::Matched;
+          }
+        }
+      }
       // A resumable blocking CALL must preserve its instruction until the
       // worker completes. Let the ordinary packet path park/resume it.
       if (parkable_ && task_module_ != nullptr &&
@@ -12618,6 +12651,125 @@ private:
     return true;
   }
 
+  bool try_bind_fixed_keywords(
+      const bytecode::BcMethod &method, const BcCode &code,
+      const std::vector<Value> &pos,
+      const std::vector<std::pair<std::uint32_t, Value>> &kw,
+      MethodArguments &out) {
+    const std::size_t count = method.params.size();
+    if (kw.empty() || count != pos.size() + kw.size() ||
+        count > kMaxFixedKeywordArguments || count > code.reg_count ||
+        !method.clause_table.empty() || !method.type_hook_ids.empty()) {
+      return false;
+    }
+
+    constexpr auto allowed = bytecode::kMethodParamFlagKeyword |
+                             bytecode::kMethodParamFlagHasDefault;
+    auto &cached = keyword_binding_plans_[method.entry_code_id %
+                                          keyword_binding_plans_.size()];
+
+    // Dispatch has already selected the current method. Check its parameter
+    // layout and the ordered keyword IDs before using the permutation. This
+    // also covers distinct method descriptors sharing an entry code object.
+    const auto bind = [&](const KeywordBindingPlan &plan) {
+      std::size_t positional = 0;
+      for (std::size_t slot = 0; slot < count; ++slot) {
+        const auto &param = method.params[slot];
+        const std::size_t source = plan.sources[slot];
+        if ((param.flags & ~allowed) != 0U) {
+          return false;
+        }
+        if ((param.flags & bytecode::kMethodParamFlagKeyword) != 0U) {
+          if (source < pos.size()) {
+            return false;
+          }
+          const auto &arg = kw[source - pos.size()];
+          if (arg.first != plan.keyword_ids[source] ||
+              arg.first != param.external_name_sym_id) {
+            return false;
+          }
+          out.supplied[slot] = &arg.second;
+        } else {
+          if (source >= pos.size() || source != positional++) {
+            return false;
+          }
+          out.supplied[slot] = &pos[source];
+        }
+      }
+      out.supplied_count = count;
+      return true;
+    };
+
+    if (cached.entry_code_id == method.entry_code_id &&
+        cached.positional_count == pos.size() &&
+        cached.argument_count == count && bind(cached)) {
+      return true;
+    }
+
+    KeywordBindingPlan plan{method.entry_code_id, pos.size(), count, {}, {}};
+    std::size_t positional = 0;
+    std::uint32_t used = 0;
+    for (std::size_t slot = 0; slot < count; ++slot) {
+      const auto &param = method.params[slot];
+      std::size_t source;
+      if ((param.flags & bytecode::kMethodParamFlagKeyword) != 0U) {
+        const auto it = std::find_if(kw.begin(), kw.end(), [&](const auto &arg) {
+          return arg.first == param.external_name_sym_id;
+        });
+        if (it == kw.end()) {
+          return false;
+        }
+        source = pos.size() + static_cast<std::size_t>(it - kw.begin());
+        plan.keyword_ids[source] = it->first;
+      } else {
+        if (positional == pos.size()) {
+          return false;
+        }
+        source = positional++;
+      }
+      const auto bit = std::uint32_t{1} << source;
+      if ((used & bit) != 0U) {
+        return false;
+      }
+      used |= bit;
+      plan.sources[slot] = static_cast<std::uint8_t>(source);
+    }
+    if (!bind(plan)) {
+      return false;
+    }
+    cached = plan;
+    return true;
+  }
+
+  bool prepare_method_arguments(
+      const Frame &frame, const bytecode::BcMethod &method, const BcCode &code,
+      const std::vector<Value> &pos,
+      const std::vector<std::pair<std::uint32_t, Value>> &kw,
+      MethodArguments &out) {
+    return try_bind_fixed_keywords(method, code, pos, kw, out) ||
+           shape_method_call(frame, method, pos, kw, &out.params, &out.slots);
+  }
+
+  void bind_method_argument(Frame &frame, std::size_t slot,
+                            const Value &value) {
+    frame.regs[slot] = value;
+    frame.initialized[slot] = 1U;
+    sync_integer_reg_from_value(frame, static_cast<std::uint32_t>(slot),
+                                frame.regs[slot]);
+  }
+
+  bool materialize_method_arguments(Frame &frame,
+                                    const bytecode::BcMethod &method,
+                                    const MethodArguments &args) {
+    if (args.supplied_count == 0) {
+      return materialize_defaults(frame, method, args.params, args.slots);
+    }
+    for (std::size_t slot = 0; slot < args.supplied_count; ++slot) {
+      bind_method_argument(frame, slot, *args.supplied[slot]);
+    }
+    return true;
+  }
+
   bool named_callable_value(Frame &frame, const Value &value) {
     if (value.is_closure() || value.is_native_function() ||
         value.is_class_object() || value.is_native_error_class()) {
@@ -12773,13 +12925,10 @@ private:
     }
     for (std::size_t slot = 0; slot < slots.size(); ++slot) {
       if (slots[slot].present) {
-        frame.regs[slot] = slots[slot].value;
         if (frame.initialized.size() < frame.regs.size()) {
           frame.initialized.resize(frame.regs.size(), 0U);
         }
-        frame.initialized[slot] = 1U;
-        sync_integer_reg_from_value(frame, static_cast<std::uint32_t>(slot),
-                                    frame.regs[slot]);
+        bind_method_argument(frame, slot, slots[slot].value);
       }
     }
     // RFC block-parameters §5: bind any `&name` block parameter from the
@@ -12988,10 +13137,8 @@ private:
 
   const bytecode::BcMethod *
   find_method_by_entry_code(std::uint32_t code_id) const {
-    for (const bytecode::BcMethod &method : module_.methods) {
-      if (method.entry_code_id == code_id) {
-        return &method;
-      }
+    if (code_by_id_ != nullptr && code_id < code_by_id_->size()) {
+      return (*code_by_id_)[code_id].method;
     }
     return nullptr;
   }
@@ -13263,7 +13410,7 @@ private:
                   thunk->leaf)
             : sputnik_ext_invoke_free(
                   *this, &caller, type_registry().native_package_tags(),
-                  reinterpret_cast<SputnikFreeFn>(fn), pos_args);
+                  reinterpret_cast<SputnikFreeFn>(fn), pos_args, thunk->leaf);
     if (!outcome.ok || fault_.has_value()) {
       *faulted = true;
       return true;
@@ -13704,23 +13851,8 @@ private:
         }
       }
       if (shaped_method != nullptr) {
-        std::vector<bytecode::MethodParamEntry> params;
-        std::vector<BoundMethodArg> slots;
-        if (!shape_method_call(frame, *shaped_method, pos_args, kw_args,
-                               &params, &slots)) {
-          return false;
-        }
-        const std::uint32_t call_pc = static_cast<std::uint32_t>(frame.pc);
-        ++frame.pc;
-        frame.active_call_pc = call_pc;
-        push_frame(*code, {}, closure->captures, closure->self, block, dst,
-                   closure->nonlocal_return_target);
-        Frame &callee_frame = frames_.back();
-        if (!materialize_defaults(callee_frame, *shaped_method, params,
-                                  slots)) {
-          return false;
-        }
-        return apply_auto_assigns(callee_frame, *shaped_method, *code);
+        return invoke_shaped_closure(frame, *shaped_method, *code, *closure,
+                                     pos_args, kw_args, block, dst);
       }
       if (!ensure_closure_arity(frame, *code, pos_args.size())) {
         return false;
@@ -13852,6 +13984,23 @@ private:
     set_fault(frame, "TypeError",
               "CALL expects closure, class, or object with call method");
     return false;
+  }
+
+  bool invoke_shaped_closure(
+      Frame &caller, const bytecode::BcMethod &method, const BcCode &code,
+      const ClosureValue &closure, const std::vector<Value> &pos,
+      const std::vector<std::pair<std::uint32_t, Value>> &kw, const Value &block,
+      std::uint32_t dst) {
+    MethodArguments args;
+    if (!prepare_method_arguments(caller, method, code, pos, kw, args)) {
+      return false;
+    }
+    caller.active_call_pc = static_cast<std::uint32_t>(caller.pc++);
+    push_frame(code, {}, closure.captures, closure.self, block, dst,
+               closure.nonlocal_return_target);
+    Frame &callee = frames_.back();
+    return materialize_method_arguments(callee, method, args) &&
+           apply_auto_assigns(callee, method, code);
   }
 
   bool complete_invoke_result(Frame &caller,
@@ -14146,7 +14295,8 @@ private:
                 handle->tag, selector);
             const auto *thunk = logical == nullptr ? nullptr
                 : dispatch_registry().native_package_thunk_descriptor(*logical);
-            if (thunk == nullptr || thunk->fn == nullptr || thunk->leaf == nullptr) {
+            if (thunk == nullptr || thunk->fn == nullptr || thunk->leaf == nullptr ||
+                thunk->leaf->signature != SPUTNIK_LEAF_HANDLE_INT) {
               handled = false;
               break;
             }
@@ -14276,16 +14426,15 @@ private:
       return true;
     }
 
-    std::vector<bytecode::MethodParamEntry> params;
-    std::vector<BoundMethodArg> slots;
-    if (!shape_method_call(caller, method, pos_args, kw_args, &params,
-                           &slots)) {
+    MethodArguments args;
+    if (!prepare_method_arguments(caller, method, *code, pos_args, kw_args,
+                                  args)) {
       return false;
     }
     if (!method.clause_table.empty()) {
-      return execute_clause_method(caller, method, *code, params, slots, self,
-                                   block, caller_result_reg, return_override,
-                                   after_init_pending);
+      return execute_clause_method(caller, method, *code, args.params,
+                                   args.slots, self, block, caller_result_reg,
+                                   return_override, after_init_pending);
     }
     const std::uint32_t call_pc = static_cast<std::uint32_t>(caller.pc);
     ++caller.pc;
@@ -14299,7 +14448,7 @@ private:
       callee.no_suspend_extent = true;
       callee.no_suspend_label = no_suspend_label;
     }
-    if (!materialize_defaults(callee, method, params, slots)) {
+    if (!materialize_method_arguments(callee, method, args)) {
       return false;
     }
     return apply_auto_assigns(callee, method, *code);
@@ -34809,23 +34958,9 @@ private:
           }
         }
         if (shaped_method != nullptr) {
-          std::vector<bytecode::MethodParamEntry> params;
-          std::vector<BoundMethodArg> slots;
-          if (!shape_method_call(frame, *shaped_method, packet.pos_args,
-                                 packet.kw_args, &params, &slots)) {
-            return;
-          }
-          const std::uint32_t call_pc = static_cast<std::uint32_t>(frame.pc);
-          ++frame.pc;
-          frame.active_call_pc = call_pc;
-          push_frame(*code, {}, closure->captures, closure->self, packet.block,
-                     packet.dst, closure->nonlocal_return_target);
-          Frame &callee_frame = frames_.back();
-          if (!materialize_defaults(callee_frame, *shaped_method, params,
-                                    slots) ||
-              !apply_auto_assigns(callee_frame, *shaped_method, *code)) {
-            return;
-          }
+          invoke_shaped_closure(frame, *shaped_method, *code, *closure,
+                                packet.pos_args, packet.kw_args, packet.block,
+                                packet.dst);
           return;
         }
         // Native-extension dispatch for a native-bound closure (5c-ii).
@@ -35763,6 +35898,9 @@ private:
   bool isolate_inline_caches_ = false;
   std::unordered_map<std::uint64_t, CallCacheEntry> isolated_call_caches_;
   std::unordered_map<std::uint64_t, IvarCacheEntry> isolated_ivar_caches_;
+  // Each VM owns its plans. A plan contains argument indices only and does
+  // not retain callable objects, values or pointers into a method table.
+  std::array<KeywordBindingPlan, 32> keyword_binding_plans_{};
   std::vector<std::shared_ptr<const ConstructorHookCacheEntry>>
       isolated_constructor_hook_caches_;
   std::string module_id_;

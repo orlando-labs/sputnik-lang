@@ -1096,6 +1096,56 @@ SputnikStatus typed_test_opaque(SputnikCtx *cx, SputnikValue,
   return SPUTNIK_OK;
 }
 
+SputnikStatus existing_handle_test_thunk(SputnikCtx *cx, const SputnikValue *args,
+                                         std::size_t argc, SputnikValue *out) {
+  ++opaque_calls;
+  if (argc != 1)
+    return sputnik_fault(cx, "ArgumentError", "expected one argument");
+  void *ptr = nullptr;
+  if (sputnik_is_handle(cx, args[0])) {
+    if (!sputnik_handle_ptr(cx, args[0], "unit.existing", &ptr))
+      return SPUTNIK_ERR;
+    *out = args[0];
+  } else {
+    *out = sputnik_make_null(cx);
+  }
+  return SPUTNIK_OK;
+}
+
+void test_existing_handle_leaf_abi() {
+  RecordingHost host;
+  NativeTagRegistry tags;
+  const SputnikLeafDescriptor leaf{SPUTNIK_LEAF_ABI_VERSION_3,
+      sizeof(SputnikLeafDescriptor), SPUTNIK_LEAF_EXISTING_HANDLE,
+      "unit.existing", {nullptr}};
+  sputnik::runtime::validate_native_leaf_descriptor(&leaf, false);
+  auto handle = std::make_shared<RuntimeForeignHandle>();
+  int resource = 17;
+  handle->ptr = &resource;
+  handle->tag = leaf.receiver_tag;
+  const Value input = Value::foreign_handle(handle);
+  const auto invoke = [&](const std::vector<Value> &args) {
+    return sputnik::runtime::sputnik_ext_invoke_free(
+        host, nullptr, tags, &existing_handle_test_thunk, args, &leaf);
+  };
+  opaque_calls = 0;
+  const auto live = invoke({input});
+  expect(live.ok && live.value.as_foreign_handle() == handle && opaque_calls == 0,
+         "existing-handle leaf aliases the exact input without running a thunk");
+  const auto raw = invoke({Value::integer(3)});
+  expect(raw.ok && raw.value.is_null() && opaque_calls == 0,
+         "non-handle takes the raw-input branch without running a thunk");
+  expect(!invoke({}).ok && host.fault_class == "ArgumentError",
+         "different arity uses ordinary thunk");
+  handle->tag = "unit.foreign";
+  expect(!invoke({input}).ok && host.fault_class == "TypeError",
+         "foreign handle retains the tag diagnostic");
+  handle->tag = leaf.receiver_tag;
+  handle->destroy();
+  expect(!invoke({input}).ok && host.fault_class == "LifetimeError" && opaque_calls == 3,
+         "destroyed handle retains the lifetime diagnostic");
+}
+
 void test_typed_leaf_abi() {
   RecordingHost host;
   NativeTagRegistry tags;
@@ -1287,6 +1337,7 @@ void test_typed_resource_leaf_abi() {
 int main() {
   test_typed_leaf_abi();
   test_typed_resource_leaf_abi();
+  test_existing_handle_leaf_abi();
   test_call_arena_value_lifetime();
   test_sputnik_ext_scalar_round_trip();
   test_sputnik_ext_str_and_bytes_round_trip();

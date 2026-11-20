@@ -3599,6 +3599,9 @@ std::unique_ptr<ast::Expr> Parser::parse_expression(int min_precedence,
         error_code(op_token, "E_OPTIONAL_BRACKET_ASSIGNMENT",
                    "optional bracket access is read-only; use strict "
                    "`receiver[key] = value`");
+      } else if (const ast::Expr *tail = last_postfix_tail(*left);
+                 tail != nullptr && find_list_field(*tail, "indices") != nullptr) {
+        error(op_token, "multiple indices support only direct assignment");
       } else if (!is_assignable(*left)) {
         error(op_token, "left side of assignment is not assignable");
       }
@@ -4837,19 +4840,7 @@ Parser::parse_postfix(std::unique_ptr<ast::Expr> expr, StopMode stop_mode) {
       return chain;
     }
     if (match(lexer::TokenKind::LBracket)) {
-      const bool optional = match(lexer::TokenKind::Question);
-      const StopMode index_mode =
-          stop_mode == StopMode::ChainGuard || stop_mode == StopMode::CollectionElement
-              ? StopMode::Normal : stop_mode;
-      std::unique_ptr<ast::Expr> index = parse_expression(0, index_mode);
-      const lexer::Token close =
-          consume(lexer::TokenKind::RBracket, "expected ']' after index");
-      auto tail = ast::make_expr("AstTailSafeIndex",
-                                 ast::join_spans(dot.span, close.span));
-      if (optional) {
-        tail->bool_field("optional", true);
-      }
-      tail->node_field("index_expr", std::move(index));
+      auto tail = parse_index_tail(dot, stop_mode, true);
       auto chain = ensure_postfix_chain(std::move(expr));
       append_postfix_tail(*chain, std::move(tail));
       return chain;
@@ -4891,19 +4882,7 @@ Parser::parse_postfix(std::unique_ptr<ast::Expr> expr, StopMode stop_mode) {
   if (check(lexer::TokenKind::LBracket) &&
       expr->span.end.offset == current().span.start.offset) {
     const lexer::Token open = advance();
-    const bool optional = match(lexer::TokenKind::Question);
-    const StopMode index_mode =
-        stop_mode == StopMode::ChainGuard || stop_mode == StopMode::CollectionElement
-            ? StopMode::Normal : stop_mode;
-    std::unique_ptr<ast::Expr> index = parse_expression(0, index_mode);
-    const lexer::Token close =
-        consume(lexer::TokenKind::RBracket, "expected ']' after index");
-    auto tail =
-        ast::make_expr("AstTailIndex", ast::join_spans(open.span, close.span));
-    if (optional) {
-      tail->bool_field("optional", true);
-    }
-    tail->node_field("index_expr", std::move(index));
+    auto tail = parse_index_tail(open, stop_mode, false);
     auto chain = ensure_postfix_chain(std::move(expr));
     append_postfix_tail(*chain, std::move(tail));
     return chain;
@@ -4946,6 +4925,42 @@ Parser::parse_postfix(std::unique_ptr<ast::Expr> expr, StopMode stop_mode) {
     return chain;
   }
   return expr;
+}
+
+std::unique_ptr<ast::Expr> Parser::parse_index_tail(const lexer::Token &open,
+                                                   StopMode stop_mode,
+                                                   bool safe) {
+  const StopMode index_mode =
+      stop_mode == StopMode::ChainGuard || stop_mode == StopMode::CollectionElement
+          ? StopMode::Normal : stop_mode;
+  const bool first_optional = match(lexer::TokenKind::Question);
+  auto first = parse_expression(0, index_mode);
+  const bool multi = match(lexer::TokenKind::Comma);
+  bool any_optional = first_optional;
+  std::vector<std::unique_ptr<ast::Expr>> indices;
+  if (multi) {
+    const auto add = [&](std::unique_ptr<ast::Expr> index, bool optional) {
+      auto item = ast::make_expr("AstIndexElement", index->span);
+      if (optional) item->bool_field("optional", true);
+      item->node_field("index_expr", std::move(index));
+      indices.push_back(std::move(item));
+    };
+    add(std::move(first), first_optional);
+    while (!check(lexer::TokenKind::RBracket)) {
+      const bool optional = match(lexer::TokenKind::Question);
+      any_optional = any_optional || optional;
+      add(parse_expression(0, index_mode), optional);
+      if (!match(lexer::TokenKind::Comma)) break;
+    }
+  }
+  const lexer::Token close =
+      consume(lexer::TokenKind::RBracket, "expected ']' after index");
+  auto tail = ast::make_expr(safe ? "AstTailSafeIndex" : "AstTailIndex",
+                             ast::join_spans(open.span, close.span));
+  if (any_optional) tail->bool_field("optional", true);
+  if (multi) tail->list_field("indices", std::move(indices));
+  else tail->node_field("index_expr", std::move(first));
+  return tail;
 }
 
 std::unique_ptr<ast::Expr> Parser::parse_block_suffix(StopMode stop_mode) {

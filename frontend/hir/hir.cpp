@@ -2709,6 +2709,21 @@ private:
     return node;
   }
 
+  std::unique_ptr<Node> lower_index_tuple(const ast::ListField &indices,
+                                          const lexer::Span &span,
+                                          bool optional_flags = false) {
+    auto tuple = make_node("HTupleLiteral", span);
+    std::vector<std::unique_ptr<Node>> elements;
+    elements.reserve(indices.values.size());
+    for (const auto &item : indices.values) {
+      elements.push_back(optional_flags
+          ? make_bool_const(bool_value(*item, "optional"), item->span)
+          : lower_expr(*node_field_required(*item, "index_expr")));
+    }
+    tuple->list_field("elements", std::move(elements));
+    return tuple;
+  }
+
   std::unique_ptr<Node> lower_conditional_assign(const ast::Expr &expr,
                                                  const ast::Expr &left,
                                                  const ast::Expr &right) {
@@ -2920,6 +2935,25 @@ private:
         }
         if (last_tail.kind == "AstTailIndex" &&
             !bool_value(last_tail, "optional")) {
+          if (const ast::ListField *indices = list_field(last_tail, "indices")) {
+            auto setter = make_node("HSend", expr.span);
+            setter->node_field("receiver", lower_postfix_chain_with_limit(
+                                              *left, tails->values.size() - 1U));
+            setter->string_field("selector", "set_indices!");
+            std::vector<std::unique_ptr<Node>> args;
+            args.push_back(lower_index_tuple(*indices, last_tail.span));
+            const std::string value_slot = allocate_temp_local(right->span);
+            auto value = make_node("HStoreLocal", right->span);
+            value->string_field("slot", value_slot);
+            value->node_field("expr", lower_expr(*right));
+            args.push_back(std::move(value));
+            setter->list_field("pos_args", std::move(args));
+            setter->list_field("kw_args", {});
+            auto assignment = make_node("HLet", expr.span);
+            assignment->node_field("binding", std::move(setter));
+            assignment->node_field("body", make_load_local(value_slot, expr.span));
+            return assignment;
+          }
           const ast::Expr *index_expr = node_field(last_tail, "index_expr");
           if (index_expr == nullptr) {
             auto node = make_node("HUnsupported", expr.span);
@@ -3517,13 +3551,23 @@ private:
         } else {
           receiver = std::move(current);
         }
-        auto node = make_node("HIndex", node_span);
+        const ast::ListField *indices = list_field(tail, "indices");
+        auto node = make_node(indices ? "HSend" : "HIndex", node_span);
         node->node_field("receiver", std::move(receiver));
-        if (bool_value(tail, "optional")) {
-          node->bool_field("optional", true);
-        }
-        if (const ast::Expr *index_expr = node_field(tail, "index_expr")) {
-          node->node_field("index_expr", lower_expr(*index_expr));
+        if (indices != nullptr) {
+          std::vector<std::unique_ptr<Node>> args;
+          args.push_back(lower_index_tuple(*indices, tail.span));
+          args.push_back(bool_value(tail, "optional")
+              ? lower_index_tuple(*indices, tail.span, true)
+              : make_null_const(tail.span));
+          node->string_field("selector", "index_many");
+          node->list_field("pos_args", std::move(args));
+          node->list_field("kw_args", {});
+        } else {
+          if (bool_value(tail, "optional")) node->bool_field("optional", true);
+          if (const ast::Expr *index_expr = node_field(tail, "index_expr")) {
+            node->node_field("index_expr", lower_expr(*index_expr));
+          }
         }
         current = safe ? wrap_safe_guard(std::move(guard_base), temp_slot,
                                          std::move(node), node_span)

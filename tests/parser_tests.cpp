@@ -467,6 +467,17 @@ void test_optional_bracket_access() {
       parse_module_raw("xs[?i] = 1\n");
   expect(has_diagnostic(module_assignment, "E_OPTIONAL_BRACKET_ASSIGNMENT"),
          "optional index assignment module diagnostic");
+
+  auto multiple = parse_ok("xs[0, 1..2, ?i]\n");
+  const auto &multi_tail = *list_field(*multiple, "tails").values[0];
+  const auto &indices = list_field(multi_tail, "indices").values;
+  expect(indices.size() == 3 && indices.back()->kind == "AstIndexElement" &&
+             bool_field(*indices.back(), "optional"),
+         "optional marker applies to one item of a multi-index");
+  expect(!parse_module_raw("xs[0, ?i] = 1\n").ok(),
+         "optional multi-index assignment is rejected");
+  expect(parse_module_raw("xs[0, 1] = 2\n").ok(),
+         "strict multi-index assignment is parsed as an assignment");
 }
 
 void test_inline_block_chain_boundary() {

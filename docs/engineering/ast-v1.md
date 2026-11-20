@@ -25,7 +25,9 @@ lowered into ordinary call/member nodes:
 - member tails are `AstTailDotMember` and `AstTailSafeMember`;
 - call tails are `AstTailCall` and `AstTailSafeCall`, with `call_style` set to
   `paren` or `bare` where applicable;
-- index tails are `AstTailIndex` and `AstTailSafeIndex`;
+- index tails are `AstTailIndex` and `AstTailSafeIndex`. A single index uses
+  `index_expr`. A comma-separated list uses `indices`, a list of
+  `AstIndexElement` nodes with their own `index_expr` and optional marker;
 - block suffixes are preserved as `AstTailBlockSuffix` immediately after the
   call/member segment they bind to;
 - inline block suffixes store `AstBlock.body` as a single expression node, while

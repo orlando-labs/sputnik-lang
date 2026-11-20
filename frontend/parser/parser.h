@@ -196,6 +196,8 @@ private:
   parse_string_literal_expr(const lexer::Token &token);
   std::unique_ptr<ast::Expr> parse_postfix(std::unique_ptr<ast::Expr> expr,
                                            StopMode stop_mode);
+  std::unique_ptr<ast::Expr> parse_index_tail(const lexer::Token &open,
+                                              StopMode stop_mode, bool safe);
   std::unique_ptr<ast::Expr> parse_block_suffix(StopMode stop_mode);
   std::unique_ptr<ast::Expr> parse_multiblock_suffix(StopMode stop_mode);
   std::unique_ptr<ast::Expr> parse_named_block_entry(StopMode stop_mode);

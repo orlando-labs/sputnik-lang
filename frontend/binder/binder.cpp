@@ -1187,6 +1187,13 @@ private:
         if (const ast::Expr *index_expr = node_field(*tail, "index_expr")) {
           visit_expr(scope_index, *index_expr);
         }
+        if (const ast::ListField *indices = list_field(*tail, "indices")) {
+          for (const auto &index : indices->values) {
+            if (const ast::Expr *value = node_field(*index, "index_expr")) {
+              visit_expr(scope_index, *value);
+            }
+          }
+        }
       } else if (tail->kind == "AstTailBlockSuffix") {
         if (const ast::Expr *block = node_field(*tail, "block")) {
           visit_expr(scope_index, *block);

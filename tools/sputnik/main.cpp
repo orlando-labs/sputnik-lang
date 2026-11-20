@@ -1587,6 +1587,8 @@ bool native_cpp_collection_selector(const std::string &selector,
                                     std::uint32_t pos_count) {
   return ((selector == "[]" || selector == "[]?" || selector == "has_index?") &&
           pos_count == 1U) ||
+         (selector == "index_many" && pos_count == 2U) ||
+         (selector == "index_bounds" && pos_count == 0U) ||
          (selector == "index" && (pos_count == 1U || pos_count == 2U)) ||
          (selector == "rindex" && pos_count == 1U) ||
          (selector == "times" && pos_count == 0U) ||
@@ -6902,6 +6904,12 @@ emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
       } else if (selector == "[]?") {
         write_reg_stmt(dst, "native_optional_index(" + read_reg_expr(recv) +
                                 ", " + read_reg_expr(arg) + ")");
+      } else if (selector == "index_many") {
+        write_reg_stmt(dst, "native_index_many(" + read_reg_expr(recv) +
+                                ", " + read_reg_expr(arg) + ", " +
+                                read_reg_expr(arg2) + ")");
+      } else if (selector == "index_bounds") {
+        write_reg_stmt(dst, "native_index_bounds(" + read_reg_expr(recv) + ")");
       } else if (selector == "[]=") {
         write_reg_stmt(dst, "native_index_set(" + read_reg_expr(recv) + ", " +
                                 read_reg_expr(arg) + ", " +
@@ -9116,6 +9124,7 @@ build_native_cpp_plan(const RunnableModuleArtifact &artifact,
   out << "#include \"runtime/native_call_buffer.h\"\n";
   out << "#include \"runtime/map_entry_snapshot.h\"\n";
   out << "#include \"runtime/map_predicate.h\"\n";
+  out << "#include \"runtime/range_slice.h\"\n";
   out << "#include \"runtime/concurrency.h\"\n";
   out << "#include \"runtime/context.h\"\n";
   out << "#include \"runtime/digest.h\"\n";
@@ -12803,38 +12812,15 @@ static void native_append_keyword_call_spread(
   out << "}\n\n";
   out << "static std::vector<std::size_t> native_slice_indices("
          "const NativeRange &range, std::size_t size) {\n";
-  out << "  if (size == 0U || !range.has_start) throw NativeRaised{native_named_error("
-         "\"IndexError\", \"array slice index is out of bounds\")};\n";
-  out << "  const auto normalize = [size](std::int64_t index, "
-         "bool allow_end) -> std::size_t {\n";
-  out << "    const std::int64_t size_i64 = "
-         "static_cast<std::int64_t>(size);\n";
-  out << "    const std::int64_t normalized = "
-         "index < 0 ? size_i64 + index : index;\n";
-  out << "    if (normalized < 0 || "
-         "static_cast<std::uint64_t>(normalized) > size || "
-         "(!allow_end && static_cast<std::uint64_t>(normalized) == size)) "
-         "throw NativeRaised{native_named_error(\"IndexError\", "
+  out << "  const auto slice = sputnik::runtime::normalize_range_slice(\n"
+         "      range.has_start ? std::optional<std::int64_t>(range.start) : std::nullopt,\n"
+         "      range.has_finish ? std::optional<std::int64_t>(range.finish) : std::nullopt,\n"
+         "      range.step, range.inclusive_end, static_cast<std::int64_t>(size));\n"
+         "  if (!slice) throw NativeRaised{native_named_error(\"IndexError\", "
          "\"array slice index is out of bounds\")};\n";
-  out << "    return static_cast<std::size_t>(normalized);\n";
-  out << "  };\n";
-  out << "  const std::size_t start = normalize(range.start, false);\n";
-  out << "  const bool allow_end = !range.inclusive_end && range.step > 0 "
-         "&& range.finish == static_cast<std::int64_t>(size);\n";
-  out << "  const std::size_t finish = range.has_finish "
-         "? normalize(range.finish, allow_end) "
-         ": (range.step > 0 ? size - 1U : 0U);\n";
-  out << "  const bool inclusive = "
-         "!range.has_finish || range.inclusive_end;\n";
   out << "  std::vector<std::size_t> indices;\n";
-  out << "  std::int64_t current = static_cast<std::int64_t>(start);\n";
-  out << "  const std::int64_t last = static_cast<std::int64_t>(finish);\n";
-  out << "  const auto in_bounds = [&] {\n";
-  out << "    if (range.step > 0) return inclusive "
-         "? current <= last : current < last;\n";
-  out << "    return inclusive ? current >= last : current > last;\n";
-  out << "  };\n";
-  out << "  while (in_bounds()) {\n";
+  out << "  std::int64_t current = slice->start;\n";
+  out << "  while (slice->includes(current)) {\n";
   out << "    indices.push_back(static_cast<std::size_t>(current));\n";
   out << "    const __int128 next = static_cast<__int128>(current) + "
          "static_cast<__int128>(range.step);\n";
@@ -14074,6 +14060,10 @@ static NativeValue native_optional_index(const NativeValue &value,
   const std::int64_t raw_index = as_int(index_value);
   if (value.tag == NativeValue::Tag::Range && raw_index < 0) {
     return NativeValue::nullv();
+  }
+  if (const auto *items = native_sequence_items_view(value)) {
+    const auto index = native_optional_sequence_index(raw_index, items->size());
+    return index ? (*items)[*index] : NativeValue::nullv();
   }
   const std::vector<NativeValue> items = native_sequence_items_copy(value);
   const std::optional<std::size_t> index =
@@ -15776,6 +15766,49 @@ static NativeValue native_index(const NativeValue &value, const NativeValue &key
     return native_regexp_group_value(as_regexp_match(value), key);
   }
   throw NativeBailout();
+}
+
+static NativeValue native_index_many(const NativeValue &value,
+                                     const NativeValue &keys,
+                                     const NativeValue &optional_flags) {
+  using Tag = NativeValue::Tag;
+  if (value.tag != Tag::List && value.tag != Tag::Tuple && value.tag != Tag::Map) {
+    throw NativeRaised{native_named_error("NoMethodError", "receiver has no index_many method")};
+  }
+  if (keys.tag != Tag::Tuple ||
+      (optional_flags.tag != Tag::Null && optional_flags.tag != Tag::Tuple)) {
+    throw NativeRaised{native_named_error("TypeError", "index_many expects indices and optional flags")};
+  }
+  const auto &indices = as_tuple(keys).items;
+  const auto *flags = optional_flags.tag == Tag::Null ? nullptr : &as_tuple(optional_flags).items;
+  if (flags && (flags->size() != indices.size() ||
+                !std::all_of(flags->begin(), flags->end(),
+                             [](const NativeValue &flag) { return flag.tag == Tag::Bool; }))) {
+    throw NativeRaised{native_named_error("TypeError", "index_many flags must match indices")};
+  }
+  std::vector<NativeValue> results;
+  results.reserve(indices.size());
+  for (std::size_t i = 0; i < indices.size(); ++i) {
+    const auto &key = indices[i];
+    const bool optional = flags && (*flags)[i].scalar_value != 0;
+    if (value.tag != Tag::Map && key.tag != Tag::Integer &&
+        (optional || key.tag != Tag::Range)) {
+      throw NativeRaised{native_named_error("TypeError", optional ? "optional collection index expects Int"
+                                                                   : "builtin SEND expects integer argument")};
+    }
+    results.push_back(optional ? native_optional_index(value, key) : native_index(value, key));
+  }
+  return NativeValue::tuple(std::move(results));
+}
+
+static NativeValue native_index_bounds(const NativeValue &value) {
+  if (value.tag != NativeValue::Tag::Range) {
+    throw NativeRaised{native_named_error("NoMethodError", "receiver has no index_bounds method")};
+  }
+  const auto &range = as_range(value);
+  return NativeValue::tuple({range.has_start ? NativeValue::integer(range.start) : NativeValue::nullv(),
+      range.has_finish ? NativeValue::integer(range.finish) : NativeValue::nullv(),
+      NativeValue::integer(range.step), NativeValue::boolean(range.inclusive_end)});
 }
 
 static NativeValue native_bytes_new(const NativeValue &value) {

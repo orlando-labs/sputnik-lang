@@ -21,6 +21,7 @@
 #include "runtime/audio.h"
 #include "runtime/map_entry_snapshot.h"
 #include "runtime/map_predicate.h"
+#include "runtime/range_slice.h"
 
 #include <algorithm>
 #include <array>
@@ -8431,58 +8432,91 @@ private:
       set_fault(frame, "TypeError", "array slice index must be IntRange");
       return std::nullopt;
     }
-    if (!bounds->start.has_value()) {
-      raise_runtime_error(frame, "IndexError",
-                          "array slice index is out of bounds");
+    const auto slice = normalize_range_slice(bounds->start, bounds->finish,
+        bounds->step, bounds->inclusive_end, static_cast<std::int64_t>(items.size()));
+    if (!slice) {
+      raise_runtime_error(frame, "IndexError", "array slice index is out of bounds");
       return std::nullopt;
     }
-
-    const std::optional<std::size_t> start = normalize_sequence_index(
-        frame, *bounds->start, items.size(), "array slice");
-    if (!start.has_value()) {
-      return std::nullopt;
-    }
-
-    std::int64_t normalized_finish = 0;
-    bool inclusive = bounds->inclusive_end;
-    if (bounds->finish.has_value()) {
-      std::optional<std::size_t> finish;
-      if (!bounds->inclusive_end && bounds->step > 0 &&
-          *bounds->finish == static_cast<std::int64_t>(items.size())) {
-        finish = items.size();
-      } else {
-        finish = normalize_sequence_index(frame, *bounds->finish, items.size(),
-                                          "array slice");
-        if (!finish.has_value()) {
-          return std::nullopt;
-        }
-      }
-      normalized_finish = static_cast<std::int64_t>(*finish);
-    } else {
-      normalized_finish =
-          bounds->step > 0
-              ? static_cast<std::int64_t>(items.empty() ? 0 : items.size() - 1U)
-              : 0;
-      inclusive = true;
-    }
-
-    RangeBounds slice_bounds;
-    slice_bounds.start = static_cast<std::int64_t>(*start);
-    slice_bounds.finish = normalized_finish;
-    slice_bounds.step = bounds->step;
-    slice_bounds.inclusive_end = inclusive;
-
     std::vector<Value> sliced;
-    std::int64_t current = *slice_bounds.start;
-    while (range_int_value_in_bounds(slice_bounds, current)) {
+    std::int64_t current = slice->start;
+    while (slice->includes(current)) {
       sliced.push_back(items[static_cast<std::size_t>(current)]);
       std::int64_t next = 0;
-      if (!checked_add_i64(current, slice_bounds.step, &next)) {
+      if (!checked_add_i64(current, slice->step, &next)) {
         break;
       }
       current = next;
     }
     return sliced;
+  }
+
+  std::optional<Value> sequence_index_value(const Frame &frame,
+                                            const std::vector<Value> &items,
+                                            const Value &key, bool optional) {
+    if (value_is_range_instance(key) && !optional) {
+      auto sliced = slice_sequence_items_by_range(frame, items, key);
+      if (!sliced) return std::nullopt;
+      return make_list_value(std::move(*sliced));
+    }
+    if (!key.is_integer()) {
+      set_fault(frame, "TypeError", optional ? "optional collection index expects Int"
+                                             : "builtin SEND expects integer argument");
+      return std::nullopt;
+    }
+    const auto index = optional
+        ? optional_sequence_index(key.as_integer(), items.size())
+        : normalize_sequence_index(frame, key.as_integer(), items.size(), "collection");
+    if (index) return items[*index];
+    return optional ? std::optional<Value>{Value::null()} : std::nullopt;
+  }
+
+  std::optional<Value> map_index_value(const Frame &frame, const MapValue &map,
+                                      const Value &key, bool optional) {
+    CollectionKeyError error;
+    const auto normalized = normalize_map_key(key, &error);
+    if (!normalized) {
+      set_fault(frame, error.error_name, error.message);
+      return std::nullopt;
+    }
+    const auto *entry = map_value_find_entry(map, *normalized, map_lookup_key_id(*normalized));
+    if (entry != nullptr) return entry->value;
+    if (optional) return Value::null();
+    raise_runtime_error(frame, "KeyError", "map key is absent");
+    return std::nullopt;
+  }
+
+  SendStatus apply_multi_index(Frame &frame, const Value &receiver,
+      const std::vector<Value> &args, const Value &block,
+      const std::vector<std::pair<std::uint32_t, Value>> &kw_args, Value *out) {
+    if (args.size() != 2 || !args[0].is_tuple() ||
+        !(args[1].is_null() || args[1].is_tuple()) ||
+        !block.is_null() || !kw_args.empty()) {
+      set_fault(frame, "TypeError", "index_many expects indices and optional flags");
+      return SendStatus::Faulted;
+    }
+    const auto &indices = args[0].as_tuple()->items;
+    const auto *flags = args[1].is_null() ? nullptr : &args[1].as_tuple()->items;
+    if (flags && (flags->size() != indices.size() ||
+                  !std::all_of(flags->begin(), flags->end(),
+                               [](const Value &flag) { return flag.is_bool(); }))) {
+      set_fault(frame, "TypeError", "index_many flags must match indices");
+      return SendStatus::Faulted;
+    }
+    const auto map = receiver.is_map() ? receiver.as_map() : nullptr;
+    const auto *items = map ? nullptr : sequence_items_view(frame, receiver);
+    if (!map && items == nullptr) return SendStatus::Faulted;
+    std::vector<Value> results;
+    results.reserve(indices.size());
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+      const bool optional = flags && (*flags)[i].as_bool();
+      auto result = map ? map_index_value(frame, *map, indices[i], optional)
+                        : sequence_index_value(frame, *items, indices[i], optional);
+      if (!result) return SendStatus::Faulted;
+      results.push_back(std::move(*result));
+    }
+    *out = make_tuple_value(std::move(results));
+    return SendStatus::Matched;
   }
 
   void append_unique_value(std::vector<Value> *items, const Value &value) {
@@ -26506,6 +26540,26 @@ private:
     if (!ensure_lifecycle_access(frame, receiver)) {
       return SendStatus::Faulted;
     }
+    if (selector == "index_many" &&
+        (receiver.is_list() || receiver.is_tuple() || receiver.is_map())) {
+      return apply_multi_index(frame, receiver, args, block, kw_args, out);
+    }
+    if (selector == "index_bounds" && value_is_range_instance(receiver)) {
+      if (!args.empty() || !kw_args.empty() || !block.is_null()) {
+        set_fault(frame, "TypeError", "Range.index_bounds expects no arguments");
+        return SendStatus::Faulted;
+      }
+      const auto bounds = extract_range_bounds(frame, receiver);
+      if (!bounds) return SendStatus::Faulted;
+      if (bounds->float_range) {
+        set_fault(frame, "TypeError", "slice index must be IntRange");
+        return SendStatus::Faulted;
+      }
+      *out = make_tuple_value({bounds->start_value.value_or(Value::null()),
+          bounds->finish_value.value_or(Value::null()), Value::integer(bounds->step),
+          Value::boolean(bounds->inclusive_end)});
+      return SendStatus::Matched;
+    }
     if (selector == "in?" || selector == "one_of?") {
       return apply_membership_send(frame, receiver, selector_text, args, block,
                                    kw_args, out);
@@ -28878,38 +28932,10 @@ private:
             if (!require_arity(1) || !require_no_block()) {
               return SendStatus::Faulted;
             }
-            if (value_is_range_instance(args[0])) {
-              if (collection_selector == "[]?") {
-                set_fault(frame, "TypeError",
-                          "optional collection index expects Int");
-                return SendStatus::Faulted;
-              }
-              const std::optional<std::vector<Value>> sliced =
-                  slice_sequence_items_by_range(frame, items, args[0]);
-              if (!sliced.has_value()) {
-                return SendStatus::Faulted;
-              }
-              *out = make_list_value(*sliced);
-              return SendStatus::Matched;
-            }
-            std::int64_t index = 0;
-            if (!require_integer_arg(0, &index)) {
-              return SendStatus::Faulted;
-            }
-            if (collection_selector == "[]?") {
-              const std::optional<std::size_t> normalized =
-                  optional_sequence_index(index, items.size());
-              *out =
-                  normalized.has_value() ? items[*normalized] : Value::null();
-              return SendStatus::Matched;
-            }
-            const std::optional<std::size_t> normalized =
-                normalize_sequence_index(frame, index, items.size(),
-                                         "collection");
-            if (!normalized.has_value()) {
-              return SendStatus::Faulted;
-            }
-            *out = items[*normalized];
+            auto value = sequence_index_value(frame, items, args[0],
+                                              collection_selector == "[]?");
+            if (!value) return SendStatus::Faulted;
+            *out = std::move(*value);
             return SendStatus::Matched;
           }
           if (collection_selector == "has_index?") {
@@ -29435,23 +29461,9 @@ private:
         if (!require_arity(1) || !require_no_block()) {
           return SendStatus::Faulted;
         }
-        CollectionKeyError error;
-        const std::optional<Value> key = normalize_map_key(args[0], &error);
-        if (!key.has_value()) {
-          set_fault(frame, error.error_name, error.message);
-          return SendStatus::Faulted;
-        }
-        const std::optional<std::uint32_t> lookup_id = map_lookup_key_id(*key);
-        const MapEntry *found = map_value_find_entry(*map, *key, lookup_id);
-        if (found == nullptr) {
-          if (collection_selector == "[]?") {
-            *out = Value::null();
-            return SendStatus::Matched;
-          }
-          raise_runtime_error(frame, "KeyError", "map key is absent");
-          return SendStatus::Faulted;
-        }
-        *out = found->value;
+        auto value = map_index_value(frame, *map, args[0], collection_selector == "[]?");
+        if (!value) return SendStatus::Faulted;
+        *out = std::move(*value);
         return SendStatus::Matched;
       }
       if (collection_selector == "fetch") {

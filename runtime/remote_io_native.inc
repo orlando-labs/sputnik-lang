@@ -97,12 +97,13 @@ static NativeValue native_fs_direct_send(const NativeValue &receiver, const std:
       if (!native_value_is_string(*encoding) || native_string_text(*encoding) != "utf8") native_host_io_error("ArgumentError", "read_text requires utf8 encoding");
     }
     auto limit = native_host_io_limit(kwargs);
-    std::shared_ptr<RuntimeBytes> bytes;
     RuntimeIoStatus status;
-    { NativeCycleSuspension suspension; status = runtime_fs_read_bytes(target, limit, &bytes); }
+    { NativeCycleSuspension suspension; status = runtime_fs_read_bytes(target, limit); }
     native_host_io_check(status);
-    if (selector == "read_bytes") return NativeValue::bytes(bytes->string());
-    auto text = bytes->to_string(); native_host_io_check(text); return NativeValue::heap_string(std::move(text.bytes));
+    if (selector == "read_bytes") return NativeValue::bytes(std::move(status.bytes));
+    auto text = RuntimeBytes(std::move(status.bytes)).to_string();
+    native_host_io_check(text);
+    return NativeValue::heap_string(std::move(text.bytes));
   }
   if (metadata) {
     native_host_io_keywords(kwargs, {});

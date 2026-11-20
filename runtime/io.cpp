@@ -2819,22 +2819,28 @@ RuntimeIoStatus runtime_fs_metadata(const RuntimePath &path,
 }
 
 RuntimeIoStatus runtime_fs_read_bytes(const RuntimePath &path,
-                                      std::optional<std::size_t> limit,
-                                      std::shared_ptr<RuntimeBytes> *bytes) {
-  if (bytes == nullptr) {
-    return io_error("TypeError", "read_bytes output is null");
-  }
+                                      std::optional<std::size_t> limit) {
   RuntimeFileOpenResult opened = RuntimeFile::open(path, RuntimeFileMode::Read);
   if (!opened.ok) {
     return opened;
   }
   RuntimeIoStatus result = opened.file->read_all(limit);
   RuntimeIoStatus close_result = opened.file->close();
+  if (result.ok && !close_result.ok) {
+    return close_result;
+  }
+  return result;
+}
+
+RuntimeIoStatus runtime_fs_read_bytes(const RuntimePath &path,
+                                      std::optional<std::size_t> limit,
+                                      std::shared_ptr<RuntimeBytes> *bytes) {
+  if (bytes == nullptr) {
+    return io_error("TypeError", "read_bytes output is null");
+  }
+  RuntimeIoStatus result = runtime_fs_read_bytes(path, limit);
   if (!result.ok) {
     return result;
-  }
-  if (!close_result.ok) {
-    return close_result;
   }
   *bytes = std::make_shared<RuntimeBytes>(std::move(result.bytes));
   return io_ok((*bytes)->count());

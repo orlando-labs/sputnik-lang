@@ -668,6 +668,9 @@ RuntimeIoStatus runtime_fs_file(const RuntimePath &path, bool *file);
 RuntimeIoStatus runtime_fs_dir(const RuntimePath &path, bool *directory);
 RuntimeIoStatus runtime_fs_metadata(const RuntimePath &path,
                                     RuntimeMetadata *metadata);
+// The two-argument form returns the owning buffer in RuntimeIoStatus::bytes.
+RuntimeIoStatus runtime_fs_read_bytes(const RuntimePath &path,
+                                      std::optional<std::size_t> limit);
 RuntimeIoStatus runtime_fs_read_bytes(const RuntimePath &path,
                                       std::optional<std::size_t> limit,
                                       std::shared_ptr<RuntimeBytes> *bytes);

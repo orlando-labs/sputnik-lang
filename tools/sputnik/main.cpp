@@ -19175,16 +19175,15 @@ static NativeValue native_fs_read_bytes(const NativeValue &receiver,
   }
   native_commit_effect();
   native_require_suspendable("fs.read_bytes");
-  std::shared_ptr<sputnik::runtime::RuntimeBytes> bytes;
   sputnik::runtime::RuntimeIoStatus status;
   {
     NativeCycleSuspension suspension;
-    status = sputnik::runtime::runtime_fs_read_bytes(sputnik::runtime::RuntimePath(path), limit, &bytes);
+    status = sputnik::runtime::runtime_fs_read_bytes(sputnik::runtime::RuntimePath(path), limit);
   }
   if (!status.ok) {
     throw NativeRaised{native_named_error(status.error_name, status.message)};
   }
-  return NativeValue::bytes(bytes == nullptr ? std::string{} : bytes->string());
+  return NativeValue::bytes(std::move(status.bytes));
 }
 
 static NativeValue native_json_stream_parse_file(const NativeValue &path_value,

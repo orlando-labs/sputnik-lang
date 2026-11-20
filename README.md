@@ -1,6 +1,8 @@
 # Sputnik Reference Implementation
 
-Language/VM release: **1.0.0**, following SemVer. Package requirements, native extensions, locks and cache policy: [language version contract](docs/engineering/language-version.md).
+Language/VM release **1.1.0** follows SemVer. See the [language version contract](docs/engineering/language-version.md) for package requirements, native extensions, locks and cache policy.
+
+[Download Sputnik](https://sputnik-lang.online/#sputnik-download) for macOS on Apple Silicon or Linux x86-64. The SDK includes the `sputnik` compiler and VM, `isputnik`, and the runtime sources for native builds.
 
 This repository is the implementation workspace for `sputnik_unified_final_spec.md`.
 

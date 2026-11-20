@@ -15,6 +15,8 @@ import threading
 import time
 
 sdk = str(Path(sys.argv[1]).resolve())
+major, minor, patch = map(int, subprocess.check_output([sdk, '--version'], text=True).split()[-1].split('.'))
+future_patch = f'>={major}.{minor}.{patch + 1} <{major + 1}.0.0'
 with tempfile.TemporaryDirectory(prefix='sputnik-registry-cli-') as temporary:
     root = Path(temporary)
     env = dict(os.environ, SPUTNIK_PKG_HOME=str(root/'home'), SPUTNIK_PKG_REGISTRY='')
@@ -31,7 +33,7 @@ with tempfile.TemporaryDirectory(prefix='sputnik-registry-cli-') as temporary:
         (directory/'main.s').write_text(f'package test.{name}\nexport answer\ndef answer(): 42\n')
         dependencies = 'dependencies:\n  \"test/base\": \"1.0.0\"\n' if name == 'lib' else ''
         artifact_dependencies = '  dependencies:\n    \"test/leaf\": \"1.0.0\"\n' if name == 'base' else ''
-        (directory/'sputnik.build.yaml').write_text(f'schema: "sputnik.build.v1"\nname: "test/{name}"\nversion: "1.0.0"\nsource_root: "."\nfiles:\n  - "main.s"\nmodule_names:\n  main.s: "test.{name}"\nartifact:\n  variant: "source"\n'+artifact_dependencies+dependencies)
+        (directory/'sputnik.build.yaml').write_text(f'schema: "sputnik.build.v1"\nname: "test/{name}"\nversion: "1.0.0"\nrequires:\n  sputnik: ">=1.0.0 <2.0.0"\nsource_root: "."\nfiles:\n  - "main.s"\nmodule_names:\n  main.s: "test.{name}"\nartifact:\n  variant: "source"\n'+artifact_dependencies+dependencies)
         archive = root/(name+'.sputnikpkg')
         cli('pkg', 'build', str(directory), '--out', str(archive))
         packages[name] = archive.read_bytes()
@@ -85,7 +87,7 @@ with tempfile.TemporaryDirectory(prefix='sputnik-registry-cli-') as temporary:
                 if state['mode'] in ['language-major','language-patch','legacy-language']:
                     item = release['artifacts'][0]
                     if state['mode'] == 'legacy-language': item.pop('compatibility')
-                    else: item['compatibility']['sputnik_requirement'] = '>=2.0.0 <3.0.0' if state['mode'] == 'language-major' else '>=1.0.1 <2.0.0'
+                    else: item['compatibility']['sputnik_requirement'] = '>=2.0.0 <3.0.0' if state['mode'] == 'language-major' else future_patch
                 if self.path.endswith('/index'):
                     future = dict(release, version='2.0.0', artifacts=[dict(variant='source', quarantined=False, compatibility=dict(sputnik_requirement='>=2.0.0 <3.0.0'))])
                     versions = [future, dict(release, version='9.0.0', yanked=True), dict(release, version='2.0.0-beta.1'), release]

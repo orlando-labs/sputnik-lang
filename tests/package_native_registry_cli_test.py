@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix='sputnik-native-registry-') as temporary
     subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-O2',*flags,'-I'+str(source_root),str(cpp),'-o',str(stage/library)],check=True)
     (stage/'main.s').write_text('package test.native_test\nexport answer\nnative def answer() -> Int from "native_answer"\n')
     (stage/'configure.s').write_text('raise "prebuilt configure must not run"\n')
-    common=dict(name='test/native',version='1.0.0',files=['main.s',library,'configure.s'],module_names={'main.s':'test.native_test'},profiles=dict(required=['core.v1','ffi.v1']))
+    common=dict(name='test/native',version='1.0.0',files=['main.s',library,'configure.s'],module_names={'main.s':'test.native_test'},profiles=dict(required=['core.v1','ffi.v1']),requires=dict(sputnik='>=1.0.0 <2.0.0'))
     module=dict(name='answer',kind='prebuilt',library=library,sputnik_version=producer_version)
     artifacts={}
     for variant in ['cpu-a','cpu-b','foreign']:

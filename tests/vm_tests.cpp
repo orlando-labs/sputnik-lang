@@ -2783,6 +2783,21 @@ void test_bare_default_and_rest_member_calls() {
   }
 }
 
+void test_bare_local_identifier_reads_or_invokes() {
+  const auto exec = execute_emitted_init(
+      "def read_local(value):\n"
+      "  value\n"
+      "\n"
+      "def answer(n = 42):\n"
+      "  n\n"
+      "\n"
+      "read_local(null) == null and read_local((&answer)) == 42 "
+      "and read_local(7) == 7\n");
+  expect(exec.ok() && exec.value.is_bool() && exec.value.as_bool(),
+         "a bare local site should read plain values and invoke a closure "
+         "with default arguments");
+}
+
 void test_implicit_self_bare_identifier_dispatch() {
   sputnik::runtime::ExecutionResult exec = execute_emitted_init(
       "class Base:\n"
@@ -13656,6 +13671,7 @@ int main() {
   test_bare_default_and_rest_member_calls();
   test_unary_rest_forwarding();
   test_guarded_unary_rest_forwarding();
+  test_bare_local_identifier_reads_or_invokes();
   test_implicit_self_bare_identifier_dispatch();
   test_property_called_as_method_rejected();
   test_dot_call_invokes_member_result();

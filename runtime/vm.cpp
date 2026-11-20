@@ -33489,7 +33489,20 @@ private:
           return;
         }
         break;
-      case QuickOpcode::BareRead: // guarded in inline iterator bodies
+      case QuickOpcode::BareRead:
+        // A bare identifier invokes function values. Watched cells can hold
+        // such values, and their reads must still record dependencies.
+        if (!frame.has_watch_registers && quick->b < frame.regs.size() &&
+            !frame.regs[quick->b].is_closure() &&
+            !frame.regs[quick->b].is_native_function()) {
+          const Value value = read_reg(frame, quick->b);
+          if (fault_ || !write_reg(frame, quick->a, value)) {
+            return;
+          }
+          ++frame.pc;
+          return;
+        }
+        break;
       case QuickOpcode::Fallback:
         break;
       case QuickOpcode::LoadK: {

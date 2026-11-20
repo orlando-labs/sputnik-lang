@@ -96,5 +96,7 @@ metadata, CLI install, corrupt archives and metadata limits. See
 `registry-integration.json` and `registry-native-build.log`. A preliminary VM
 run verified source publication/download before the complete native run.
 
-The checked-in logs and JSON reports are compact evidence; complete intermediate
-artifacts and compiler logs were written under `/tmp/sputnik-yaml-check`.
+The JSON reports summarize the results. The original logs are available in the
+[archived evidence directory](https://github.com/orlando-labs/sputnik-lang/tree/abca720d545dfc7841057752e1075a8a5b7257bf/docs/evidence/2026-10-29/package-yaml-workflow).
+Complete intermediate artifacts and compiler logs were written under
+`/tmp/sputnik-yaml-check`.

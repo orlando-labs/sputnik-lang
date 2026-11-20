@@ -318,7 +318,8 @@ void test_language_semver_patch_boundary() {
   expect(decoded.module.dependencies[0].min_language_version.patch == 5 &&
          decoded.module.dependencies[0].max_language_version.patch == 8,
          "dependency language patch bounds were lost");
-  module.language_version.patch = SPUTNIK_VERSION_PATCH + 1;
+  module.language_version = {SPUTNIK_VERSION_MAJOR, SPUTNIK_VERSION_MINOR,
+                             SPUTNIK_VERSION_PATCH + 1};
   decoded = deserialize_module(serialize_module(module));
   expect(!decoded.ok() && has_error_code(decoded, "BC1004"),
          "future producer patch version was accepted");

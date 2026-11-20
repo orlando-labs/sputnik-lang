@@ -9,6 +9,7 @@
 #include "package/package.h"
 #include "runtime/frozen_image.h"
 #include "runtime/native_bridge.h"
+#include "runtime/version.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -358,8 +359,8 @@ void test_frozen_image_verify_rejects_native_extension_mismatches() {
   };
 
   rejects(replace_first(fixture.image.serialized,
-                        "native_extension.0.sputnik_version=1.0.0",
-                        "native_extension.0.sputnik_version=2.0.0"),
+                        "native_extension.0.sputnik_version=" SPUTNIK_VERSION,
+                        "native_extension.0.sputnik_version=999.0.0"),
           "frozen image verify should reject changed sputnik_ext ABI version");
   rejects(replace_first(fixture.image.serialized,
                         "native_extension.0.native_source_sha256=sha256:",

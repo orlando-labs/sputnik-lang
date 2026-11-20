@@ -14,6 +14,7 @@ import tempfile
 import threading
 
 sdk = str(Path(sys.argv[1]).resolve())
+producer_version = subprocess.check_output([sdk, '--version'], text=True).strip().split()[-1]
 source_root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='sputnik-native-registry-') as temporary:
     root = Path(temporary)
@@ -38,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix='sputnik-native-registry-') as temporary
     (stage/'main.s').write_text('package test.native_test\nexport answer\nnative def answer() -> Int from "native_answer"\n')
     (stage/'configure.s').write_text('raise "prebuilt configure must not run"\n')
     common=dict(name='test/native',version='1.0.0',files=['main.s',library,'configure.s'],module_names={'main.s':'test.native_test'},profiles=dict(required=['core.v1','ffi.v1']))
-    module=dict(name='answer',kind='prebuilt',library=library,sputnik_version="1.0.0")
+    module=dict(name='answer',kind='prebuilt',library=library,sputnik_version=producer_version)
     artifacts={}
     for variant in ['cpu-a','cpu-b','foreign']:
         actual=dict(target)
@@ -59,7 +60,7 @@ with tempfile.TemporaryDirectory(prefix='sputnik-native-registry-') as temporary
             def metadata(v):
                 a=artifacts.get(v, artifacts['cpu-a'])
                 item = dict(package_ref='test/native',version='1.0.0',variant=v,kind='library',bundle='none',native_mode='prebuilt',native_payload=True,
-                    target=a['target'],compatibility=dict(sputnik_requirement=">=1.0.0 <2.0.0",sputnik_versions=["1.0.0"]),quarantined=False,size=len(a['body']),sha256='sha256:'+'0'*64 if state['bad_digest'] else a['sha256'],
+                    target=a['target'],compatibility=dict(sputnik_requirement=">=1.0.0 <2.0.0",sputnik_versions=[producer_version]),quarantined=False,size=len(a['body']),sha256='sha256:'+'0'*64 if state['bad_digest'] else a['sha256'],
                     url=origin+base+'/versions/1.0.0/artifacts/'+v+'/download')
                 if v == 'native-source': item['native_mode'] = 'source'
                 if v == 'source-runtime': item.update(native_mode='source', bundle='runtime')
@@ -282,7 +283,7 @@ with tempfile.TemporaryDirectory(prefix='sputnik-native-registry-') as temporary
             bad_library = 'lib/'+label+('.dylib' if mac else '.so')
             subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-O2',*flags,'-I'+str(source_root),str(cpp),'-o',str(stage/bad_library)],check=True)
             bad_manifest = dict(common, name='test/'+label, files=['main.s',bad_library], target=target,
-                native_extensions=[dict(name='answer',kind='prebuilt',library=bad_library,sputnik_version='1.0.0')])
+                native_extensions=[dict(name='answer',kind='prebuilt',library=bad_library,sputnik_version=producer_version)])
             (stage/'sputnik.build.yaml').write_text(json.dumps(bad_manifest))
             bad_artifact = root/(label+'.sputnikpkg')
             cli('pkg','build',stage,'--out',bad_artifact)

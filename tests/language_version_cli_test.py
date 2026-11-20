@@ -5,12 +5,20 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
 import tempfile
 
 binary = str(Path(sys.argv[1]).resolve())
+header = (Path(__file__).resolve().parents[1] / 'runtime/version.h').read_text()
+major, minor, patch = (int(re.search(rf'^#define SPUTNIK_VERSION_{part} (\d+)$', header, re.M)[1])
+                       for part in ('MAJOR', 'MINOR', 'PATCH'))
+expected_version = f'{major}.{minor}.{patch}'
+current_lock_version = f'sputnik_version = "{expected_version}"'
+next_major = f'{major + 1}.0.0'
+next_patch = f'{major}.{minor}.{patch + 1}'
 with tempfile.TemporaryDirectory(prefix='sputnik-language-version-') as temporary:
     root = Path(temporary)
     env = dict(os.environ, SPUTNIK_PKG_HOME=str(root/'home'),
@@ -51,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix='sputnik-language-version-') as temporar
                 item = tarfile.TarInfo(name); item.size = len(files[name]); item.mode = 0o644
                 archive.addfile(item, io.BytesIO(files[name]))
 
-    assert cli('--version').strip() == 'sputnik 1.0.0'
+    assert cli('--version').strip() == f'sputnik {expected_version}'
     package, data = source('version_leaf')
     source_archive = root/'source.sputnikpkg'
     bytecode_archive = root/'bytecode.sputnikpkg'
@@ -63,8 +71,9 @@ with tempfile.TemporaryDirectory(prefix='sputnik-language-version-') as temporar
             assert published['requires'] == {'sputnik':'>=1.0.0 <2.0.0'}
             if archive == bytecode_archive:
                 metadata = json.load(packed.extractfile('meta/build.json'))
-                assert all(m['language'] == [1,0,0] and m['format'] == [1,2] for m in metadata['bytecode'].values())
-    for requirement in ['>=2.0.0 <3.0.0', '>=1.0.1 <2.0.0']:
+                assert all(m['language'] == [major, minor, patch] and m['format'] == [1,2]
+                           for m in metadata['bytecode'].values())
+    for requirement in [f'>={next_major} <{major + 2}.0.0', f'>={next_patch} <{next_major}']:
         manifest(package, dict(data, requires=dict(sputnik=requirement)))
         assert 'LANGUAGE_VERSION_MISMATCH' in cli('pkg','build',package,'--out',root/'bad.sputnikpkg',ok=False)
     for requirement in ['*','>=1.0.0','1.0','1.0.0 ||']:
@@ -84,9 +93,9 @@ with tempfile.TemporaryDirectory(prefix='sputnik-language-version-') as temporar
     cli('pkg','lock',consumer)
     lock = root/'sputnik.lock'
     original = lock.read_text()
-    assert 'sputnik_version = "1.0.0"' in original
-    for changed in [original.replace('sputnik_version = "1.0.0"','sputnik_version = "2.0.0"'),
-                    original.replace('sputnik_version = "1.0.0"\n','')]:
+    assert current_lock_version in original
+    for changed in [original.replace(current_lock_version, f'sputnik_version = "{next_major}"'),
+                    original.replace(current_lock_version + '\n', '')]:
         lock.write_text(changed)
         assert 'LOCK_LANGUAGE_MISMATCH' in cli('run',consumer,ok=False)
     cli('pkg','lock',consumer)

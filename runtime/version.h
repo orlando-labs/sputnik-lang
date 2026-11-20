@@ -4,7 +4,7 @@
 /* One release identity for the language, VM and native extension contract.
  * Incompatible changes to any of them require a SemVer major release. */
 #define SPUTNIK_VERSION_MAJOR 1
-#define SPUTNIK_VERSION_MINOR 0
+#define SPUTNIK_VERSION_MINOR 1
 #define SPUTNIK_VERSION_PATCH 0
 #define SPUTNIK_VERSION_STRINGIFY_(x) #x
 #define SPUTNIK_VERSION_STRINGIFY(x) SPUTNIK_VERSION_STRINGIFY_(x)

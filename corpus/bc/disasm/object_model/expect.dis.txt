@@ -1,5 +1,5 @@
-; sputnik.bc.v1 sha256=a4d6ddd0e34b1053e93e96abd2f2b1ddad70d33556d5fdeb4b6ce499ca1b03d8
-.header format=1.2 language=1.0.0 profile_flags=0 file_flags=0 abi=0000000000000000000000000000000000000000000000000000000000000000
+; sputnik.bc.v1 sha256=910ddb342c6e858f732bb1b25912315eccf39e4f4cac100bd1222ed9b71de9f0
+.header format=1.2 language=1.1.0 profile_flags=0 file_flags=0 abi=0000000000000000000000000000000000000000000000000000000000000000
 .sections
   STRS offset=348 size=72 align=1 flags=0
   SYMS offset=420 size=119 align=1 flags=0

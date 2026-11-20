@@ -210,20 +210,13 @@ bool set_nonblocking(int fd) {
   return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-RuntimeIoStatus fd_read_once(int fd, RuntimeByteBuffer &buffer,
+RuntimeIoStatus fd_read_into(int fd, void *bytes, std::size_t size,
                              bool nonblocking, const Deadline &deadline,
-                             const char *operation,
-                             std::uint64_t resource_id = 0,
-                             std::string resource = {}) {
-  if (buffer.read_mode() || buffer.remaining() == 0) {
-    return io_error("ArgumentError", "read buffer has no remaining capacity");
-  }
-
-  std::vector<std::uint8_t> bytes(buffer.remaining());
+                             const char *operation, std::uint64_t resource_id,
+                             const std::string &resource) {
   while (true) {
-    const ssize_t count = ::read(fd, bytes.data(), bytes.size());
+    const ssize_t count = ::read(fd, bytes, size);
     if (count > 0) {
-      buffer.append(bytes.data(), static_cast<std::size_t>(count));
       return io_ok(static_cast<std::size_t>(count));
     }
     if (count == 0) {
@@ -245,6 +238,24 @@ RuntimeIoStatus fd_read_once(int fd, RuntimeByteBuffer &buffer,
     }
     return errno_status(operation);
   }
+}
+
+RuntimeIoStatus fd_read_once(int fd, RuntimeByteBuffer &buffer,
+                             bool nonblocking, const Deadline &deadline,
+                             const char *operation,
+                             std::uint64_t resource_id = 0,
+                             const std::string &resource = {}) {
+  if (buffer.read_mode() || buffer.remaining() == 0) {
+    return io_error("ArgumentError", "read buffer has no remaining capacity");
+  }
+  std::vector<std::uint8_t> bytes(buffer.remaining());
+  RuntimeIoStatus result = fd_read_into(fd, bytes.data(), bytes.size(),
+                                        nonblocking, deadline, operation,
+                                        resource_id, resource);
+  if (result.count != 0) {
+    buffer.append(bytes.data(), result.count);
+  }
+  return result;
 }
 
 int socket_send_flags() {
@@ -1182,22 +1193,55 @@ RuntimeIoStatus RuntimeFile::read_all(std::optional<std::size_t> limit) {
   if (!access.ok) {
     return access;
   }
-  std::string bytes;
+  if (mode_ == RuntimeFileMode::Write || mode_ == RuntimeFileMode::Append) {
+    return io_error("PermissionDeniedError", "file is not open for reading");
+  }
+
+  RuntimeIoStatus output = io_ok();
+  std::string &bytes = output.bytes;
+  struct stat info{};
+  if (::fstat(fd_, &info) == 0 && S_ISREG(info.st_mode)) {
+    const off_t position = ::lseek(fd_, 0, SEEK_CUR);
+    if (position >= 0 && position < info.st_size) {
+      const auto remaining = static_cast<std::uintmax_t>(info.st_size - position);
+      // Size is a hint. Read through the limit as before if the file appears
+      // too large, so a concurrent truncate and the file position are honored.
+      if (remaining <= bytes.max_size() && (!limit || remaining <= *limit)) {
+        bytes.resize(static_cast<std::size_t>(remaining));
+      }
+    }
+  }
+
+  constexpr std::size_t kDirectReadSize = 1024 * 1024;
+  char chunk[8192];
+  std::size_t size = 0;
   while (true) {
-    RuntimeByteBuffer buffer(8192);
-    RuntimeIoStatus result = read(buffer);
+    access = check_access();
+    if (!access.ok) {
+      return access;
+    }
+    // An actual EOF ends the read. The file may have shrunk or grown since
+    // fstat, and some virtual files report zero despite containing data.
+    const std::size_t unused = bytes.size() - size;
+    const auto result = fd_read_into(
+        fd_, unused != 0 ? bytes.data() + size : chunk,
+        unused != 0 ? std::min(unused, kDirectReadSize) : sizeof(chunk),
+        false, std::nullopt, "file read", resource_id(), path_);
     if (result.eof) {
-      RuntimeIoStatus done = io_ok(bytes.size());
-      done.bytes = std::move(bytes);
-      return done;
+      bytes.resize(size);
+      output.count = size;
+      return output;
     }
     if (!result.ok) {
       return result;
     }
-    if (limit.has_value() && bytes.size() + result.count > *limit) {
+    if (limit && result.count > *limit - size) {
       return io_error("ArgumentError", "read_all limit exceeded");
     }
-    bytes += buffer.bytes();
+    if (unused == 0) {
+      bytes.append(chunk, result.count);
+    }
+    size += result.count;
   }
 }
 

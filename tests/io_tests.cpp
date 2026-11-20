@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
@@ -167,6 +168,64 @@ void test_file_contract() {
              "ArgumentError",
          "exclusive without create should be rejected");
   ::unlink(path.string().c_str());
+}
+
+void test_file_read_all() {
+  using sputnik::runtime::RuntimeSeekWhence;
+  const RuntimePath path(temp_path("read_all.bin"));
+  std::string payload(2 * 1024 * 1024 + 19, 'a');
+  payload[5] = '\0';
+  payload.back() = static_cast<char>(0xff);
+  RuntimeFileOpenOptions options;
+  options.create = true;
+  options.truncate = true;
+  auto writer = RuntimeFile::open(path, RuntimeFileMode::Write, options);
+  expect(writer.ok && writer.file->write_all(payload).ok,
+         "read_all test file write failed");
+  expect(writer.file->read_all(std::nullopt).error_name == "PermissionDeniedError",
+         "read_all must reject a write-only file");
+  expect(writer.file->close().ok, "read_all test file close failed");
+
+  auto reader = RuntimeFile::open(path, RuntimeFileMode::Read);
+  expect(reader.ok && reader.file->seek(5, RuntimeSeekWhence::Start).ok,
+         "read_all test file seek failed");
+  const auto exact = reader.file->read_all(payload.size() - 5);
+  expect(exact.ok && !exact.eof && exact.count == payload.size() - 5 &&
+             exact.bytes == payload.substr(5) &&
+             reader.file->tell().count == payload.size(),
+         "read_all must respect the current offset and exact limit");
+
+  expect(reader.file->seek(1, RuntimeSeekWhence::End).ok,
+         "read_all seek past EOF failed");
+  const auto empty = reader.file->read_all(0);
+  expect(empty.ok && !empty.eof && empty.count == 0 && empty.bytes.empty() &&
+             reader.file->tell().count == payload.size() + 1,
+         "read_all past EOF must succeed without changing the offset");
+
+  expect(reader.file->seek(0, RuntimeSeekWhence::Start).ok,
+         "read_all rewind failed");
+  const auto limited = reader.file->read_all(8192 + 1);
+  expect(!limited.ok && limited.error_name == "ArgumentError" &&
+             limited.bytes.empty() && reader.file->tell().count == 2 * 8192,
+         "read_all must consume the first chunk that exceeds the limit");
+  expect(reader.file->close().ok, "read_all reader close failed");
+  ::unlink(path.string().c_str());
+
+  const RuntimePath fifo(temp_path("read_all.fifo"));
+  expect(::mkfifo(fifo.string().c_str(), 0600) == 0,
+         "read_all FIFO creation failed");
+  auto fifo_reader = RuntimeFile::open(fifo, RuntimeFileMode::Read);
+  auto fifo_writer = RuntimeFile::open(fifo, RuntimeFileMode::Write);
+  const std::string fifo_payload("a\0b", 3);
+  expect(fifo_reader.ok && fifo_writer.ok &&
+             fifo_writer.file->write_all(fifo_payload).ok && fifo_writer.file->close().ok,
+         "read_all FIFO write failed");
+  const auto streamed = fifo_reader.file->read_all(fifo_payload.size());
+  expect(streamed.ok && streamed.count == fifo_payload.size() &&
+             streamed.bytes == fifo_payload,
+         "read_all must read a FIFO through EOF");
+  expect(fifo_reader.file->close().ok, "read_all FIFO reader close failed");
+  ::unlink(fifo.string().c_str());
 }
 
 void test_pipe_contract() {
@@ -686,6 +745,7 @@ int main() {
   test_name_enums_and_path();
   test_byte_buffer();
   test_file_contract();
+  test_file_read_all();
   test_pipe_contract();
   test_checked_and_unchecked_sharing();
   test_strand_confinement_owner_namespaces();

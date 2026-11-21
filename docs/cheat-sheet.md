@@ -1,6 +1,6 @@
 # Sputnik cheat sheet
 
-Compact syntax reference + everyday recipes. Based on the working-tree [language spec](../sputnik_unified_final_spec.md), especially Parts I–III; [runtime grammar](../sputnik_runtime_project_design.md) fills in block parameters and lexical rules. Examples are independent; names such as `users`, `cfg`, and `load` stand for application values/APIs. Optional profiles and reference additions are marked separately.
+Syntax reference and everyday recipes for **Sputnik 1.1.0**. See the [language specification](../sputnik_unified_final_spec.md) for semantics and the [runtime grammar](../sputnik_runtime_project_design.md) for block parameters and lexical rules. Examples are independent. Names such as `users`, `cfg`, and `load` stand for application values or APIs. Optional profiles and reference additions are marked separately.
 
 ## 1. Essentials
 
@@ -96,6 +96,37 @@ Array.filled(3, 0)                 # repeated value; objects share one reference
 `{}` is an empty Map; `{x}` is a one-element Set. Ordinary Map treats `:name` and `"name"` as the same key and exports name keys as strings. `StrictMap` distinguishes them. Duplicate map keys overwrite the value; sets deduplicate. `Map{…}` / `Set{…}` are explicit constructors; `HashMap{…}`, `StrictHashMap{…}`, `HashSet{…}` also have spellings, but hash-backed performance is not guaranteed by the current reference profile.
 
 `[?key]` handles absence, not arbitrary errors, and is read-only syntax. Use `contains?(key)` / `has_index?(i)` to distinguish missing entries from stored `null`. `.?.` guards only a null receiver; protect each nullable step. Open ranges (`1..`, `1..:2`) need a finite bound before materialization/spread; slicing supplies one. Step zero is invalid.
+
+**Several indices in one read.** Arrays, tuples, and maps return a tuple in
+the order of the requested entries. Prefix one index or key with `?` to get
+`null` for that missing entry. A missing required index raises `IndexError`
+and a missing required key raises `KeyError`.
+
+```sputnik
+xs = [1, 9, 2]
+r = 1...3
+xs[0, 2, ?6]                       # (1, 2, null)
+xs[0, r, ?6]                       # (1, [9, 2], null)
+
+m = {:a: 1, :b: 2, (:a, :b): 7}
+m[:a, :b, ?:c]                     # (1, 2, null)
+m[(:a, :b)]                        # 7, lookup by one tuple key
+```
+
+**Tensor axes.** With [Torch 0.1.9](https://registry.sputnik-lang.online/api/v1/namespaces/slowpilot/packages/torch/versions/0.1.9),
+the entries in brackets index successive axes in one operation. Pass an
+ordinary integer `Range` as an axis index. Tensor indices are strict.
+
+```sputnik
+from slowpilot.torch import tensor
+
+x = tensor([[1, 2, 3], [4, 5, 6]])
+columns = 0...2
+x[1, 2].item                       # 6
+x[1, columns].to_a                 # [4, 5]
+x[1, 2..0:-2].to_a                 # [6, 4]
+# x[1, ?9]                        # TypeError: optional Tensor index
+```
 
 `?=` and `or=` evaluate the target once and evaluate the RHS only when a write is needed; they return the retained or assigned value. Indexed targets use optional lookup and ordinary assignment: a missing map key can be inserted, while an out-of-bounds array write raises `IndexError`. `a?=b` means `a ?= b`; use `ready? = false` to assign to a predicate-suffixed name.
 

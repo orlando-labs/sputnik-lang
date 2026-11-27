@@ -148,10 +148,18 @@ def project_commands_and_apply(binary, root):
         terminal.send(F6)
         terminal.expect(b"environment Apply failed:")
         terminal.expect_current(b"sheet:main", dirty=True)
-        # A failed candidate environment must not erase the successful result
-        # produced by the previously applied environment.
-        terminal.expect(b"=> 7")
+        # Cell diagnostics occupy the result panel after a rejected Apply.
+        # Unit tests inspect the retained result; the PTY check also verifies
+        # recovery with the same dirty source after restoring the import.
+        terminal.expect(b"missing notebook input 'A'")
         assert read_document(document_file)["auto_imports"] == []
+        run_command(
+            terminal, "auto-import models on",
+            b"auto-import enabled; structure saved; F6 Apply to use changes",
+        )
+        terminal.send(F6)
+        terminal.expect(b"environment applied")
+        terminal.expect(b"=> 7")
 
         terminal.send(b"\x1b[21~")
         terminal.expect(b"unsaved changes")

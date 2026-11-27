@@ -1,8 +1,8 @@
 {
   "schema": "sputnik.bc.v1",
-  "source_hash": "3cb3a6f207ef4cf97e57d3c82efa73f13e75b8ce110562439c61ec94e54c0f6d",
+  "source_hash": "21b12af989cc30d4597fc0821603a9a152fddfc1a312009662d3ee27bbd01a91",
   "format_version": {"major": 1, "minor": 2},
-  "language_version": {"major": 1, "minor": 1, "patch": 0},
+  "language_version": {"major": 1, "minor": 1, "patch": 1},
   "profile_flags": 0,
   "file_flags": 0,
   "abi_hash": "0000000000000000000000000000000000000000000000000000000000000000",

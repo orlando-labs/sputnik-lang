@@ -1310,6 +1310,16 @@ void validate_cell(const ProjectCell &cell, std::set<CellId> *cell_ids,
 
 } // namespace
 
+bool is_project_module_id(const std::string &id) {
+  bool start = true;
+  for (const char ch : id) {
+    if (ch == '.' && !start) { start = true; continue; }
+    if (!(start ? is_identifier_start(ch) : is_identifier_continue(ch))) return false;
+    start = false;
+  }
+  return !start;
+}
+
 bool project_image_option(const ProjectComponent &component, const std::string &key) {
   const auto found = component.extra.find(key);
   if (found == component.extra.end()) return false;
@@ -2410,7 +2420,7 @@ PeriodicWorkSettings project_periodic_work_settings(const ProjectComponent &comp
     target = *flag;
   };
   string("module_id", settings.module_id); string("function", settings.function);
-  validate_module_id(settings.module_id, "periodic work module_id");
+  if (!is_project_module_id(settings.module_id)) document_error("periodic work module_id", "expected a dot-separated module name");
   validate_module_id(settings.function, "periodic work function");
   string("timing", settings.timing); string("retention", settings.retention);
   if (settings.timing != "fixed_rate" && settings.timing != "fixed_delay")
@@ -2518,9 +2528,9 @@ ProjectActionInvocation project_action_invocation(const ProjectComponent &compon
     if (name.empty() || name.size() > 256 || !(std::isalpha(static_cast<unsigned char>(name[0])) || name[0] == '_')) return false;
     return std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isalnum(c) || c == '_'; });
   };
-  if (!identifier(module_id) || !identifier(function_id)) throw std::runtime_error("invalid action module/function name");
+  if (module_id.size() > 256 || !is_project_module_id(module_id) || !identifier(function_id)) throw std::runtime_error("invalid action module/function name");
   auto snapshot = std::make_shared<runtime::NotebookInputSnapshot>(inputs);
-  std::string source = "import " + module_id + "\n" + module_id + "." + function_id + "(";
+  std::string source = "import " + module_id + "\n" + module_id.substr(module_id.rfind('.') + 1) + "." + function_id + "(";
   if (const auto settings = component.extra.find("p1"); settings != component.extra.end()) {
     const auto root = JsonParser(settings->second).parse(); require_object(root, "p1");
     if (const auto arguments = find_member(root, "arguments")) {
@@ -2702,7 +2712,7 @@ void validate_project_document(const ProjectDocument &document) {
   for (std::size_t index = 0U; index < document.modules.size(); ++index) {
     const ProjectModule &module = document.modules[index];
     const std::string path = "modules[" + std::to_string(index) + "]";
-    validate_module_id(module.id, path + ".id");
+    if (!is_project_module_id(module.id)) document_error(path + ".id", "module id must contain dot-separated [A-Za-z_][A-Za-z0-9_]* identifiers");
     validate_module_path(module.path, path + ".path");
     if (!module_ids.insert(module.id).second) {
       document_error(path + ".id", "module id is not unique");
@@ -2785,6 +2795,12 @@ void validate_project_document(const ProjectDocument &document) {
         if (c.v_align != "top" && c.v_align != "center" && c.v_align != "bottom" && c.v_align != "stretch")
           throw std::runtime_error("invalid component vertical alignment");
         const bool image_component = c.kind == "image" || c.kind == "image_carousel";
+        if (const auto shadow = c.extra.find("shadow"); shadow != c.extra.end()) {
+          if (c.kind != "plot" && c.kind != "live_chart" && !image_component)
+            throw std::runtime_error("shadow is supported on figure, live chart and image components");
+          if (!std::holds_alternative<bool>(parse_project_input_value(shadow->second)))
+            throw std::runtime_error("shadow must be Bool");
+        }
         const bool text_cell = c.kind == "rich_text";
         const bool form = c.kind == "parameter_form";
         const bool group = c.kind == "group" || c.kind == "split";
@@ -2898,6 +2914,12 @@ void validate_project_document(const ProjectDocument &document) {
           }
         }
         if (c.kind == "progress" || c.kind == "stopwatch") {
+          if (c.kind == "progress") {
+            if (const auto flag = c.extra.find("show_eta"); flag != c.extra.end()) {
+              if (!std::holds_alternative<bool>(parse_project_input_value(flag->second)))
+                throw std::runtime_error("show_eta must be Bool");
+            }
+          }
           if (const auto id = c.extra.find(c.kind == "progress" ? "progress_id" : "stopwatch_id"); id != c.extra.end()) {
             const auto value = parse_project_input_value(id->second);
             const auto text = std::get_if<std::string>(&value);
@@ -2935,6 +2957,15 @@ void validate_project_document(const ProjectDocument &document) {
           }
         } else if (c.panels) throw std::runtime_error("only tabs and group components may own panels");
         if (image_component) {
+          if (const auto value = c.extra.find("image_max_height"); value != c.extra.end()) {
+            const auto parsed = parse_project_input_value(value->second);
+            double height = 0;
+            if (const auto integer = std::get_if<std::int64_t>(&parsed)) height = *integer;
+            else if (const auto real = std::get_if<double>(&parsed)) height = *real;
+            else throw std::runtime_error("image_max_height must be numeric");
+            if (!std::isfinite(height) || height < 1 || height > 4096)
+              throw std::runtime_error("image_max_height must be 1..4096 points");
+          }
           for (const auto key : {"image_allow_save", "image_allow_load", "image_allow_read", "image_annotator"})
             (void)project_image_option(c, key);
           (void)project_image_assets(c);

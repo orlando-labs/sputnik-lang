@@ -109,7 +109,7 @@ std::vector<BundledModuleSource> load_directory_dependency(
     if (module.name.empty() || !names.insert(module.name).second) throw std::runtime_error("duplicate/empty package module: " + module.name);
     const auto path = source_member(root, manifest_dir, module.path);
     result.push_back({module.name, path.string(), read_source(path, &budget),
-                      dependency.auto_import && module.name == root_module, {}});
+                      dependency.auto_import && module.name == root_module, {}, false});
   }
   if (!names.count(root_module)) throw std::runtime_error("package root is not a declared module: " + root_module);
   return result;

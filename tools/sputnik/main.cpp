@@ -21738,11 +21738,13 @@ static SPUTNIK_NATIVE_ALWAYS_INLINE NativeValue native_numeric_fast_cmp_int_rhs(
     auto writer = kwargs.empty() ? sputnik::runtime::current_runtime_stdout()
                                  : as_native_text_writer(kwargs[0].value).value;
     native_commit_effect();
-    if (args.empty()) native_check_text_write(writer->write_str("\n"));
+    std::string output;
+    if (args.empty()) output = "\n";
     for (const auto &arg : args) {
-      native_check_text_write(writer->write_str(native_value_to_display_string(arg)));
-      native_check_text_write(writer->write_str("\n"));
+      output += native_value_to_display_string(arg);
+      output.push_back('\n');
     }
+    native_check_text_write(writer->write_str(output));
     return NativeValue::nullv();
 }
 static NativeValue native_call_print(const NativeArgsView &args,
@@ -27380,6 +27382,10 @@ NativeExecutableBuildResult build_native_executable(
   for (const sputnik::pkg::PackageNativeExtension &extension :
        native_extensions) {
     std::vector<std::string> unit_flags;
+#ifdef SPUTNIK_PCRE2_INCLUDE_DIR
+    // Extensions may use the SDK regexp engine, which shares the host PCRE2.
+    unit_flags.push_back("-I" SPUTNIK_PCRE2_INCLUDE_DIR);
+#endif
     for (const std::string &flag : extension.cxxflags) {
       if (native_cxxflag_rejected(flag)) {
         throw std::runtime_error(
@@ -29399,6 +29405,9 @@ std::filesystem::path prepare_native_extension_library(
     std::filesystem::create_directories(artifact_dir);
     for (const sputnik::pkg::PackageNativeExtension &extension : extensions) {
       std::vector<std::string> unit_flags;
+#ifdef SPUTNIK_PCRE2_INCLUDE_DIR
+      unit_flags.push_back("-I" SPUTNIK_PCRE2_INCLUDE_DIR);
+#endif
       for (const std::string &flag : extension.cxxflags) {
         if (native_cxxflag_rejected(flag)) {
           throw std::runtime_error(

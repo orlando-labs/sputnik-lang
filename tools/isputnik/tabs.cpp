@@ -51,7 +51,8 @@ bool same_bundled_sources(const std::vector<BundledModuleSource> &left,
     const BundledModuleSource &a = left[index];
     const BundledModuleSource &b = right[index];
     if (a.id != b.id || a.path != b.path || a.source != b.source ||
-        a.auto_import != b.auto_import || a.load_error != b.load_error) {
+        a.auto_import != b.auto_import || a.load_error != b.load_error ||
+        a.notebook_auto_exports != b.notebook_auto_exports) {
       return false;
     }
   }
@@ -146,6 +147,7 @@ ProjectTabs::ProjectTabs(sputnik::notebook::LoadedProject project,
   if (tabs_.empty()) {
     throw std::runtime_error("project has no tabs");
   }
+  sort_module_tabs();
 
   if (!initial_sheet.empty() || !initial_module.empty()) {
     const std::string &wanted = initial_sheet.empty() ? initial_module
@@ -258,6 +260,7 @@ void ProjectTabs::save_active() {
   } else {
     save_project_session(&tab.session, &project_);
   }
+  save_bookmarks();
 }
 
 void ProjectTabs::attach_new_tab(ProjectTab *tab) {
@@ -525,6 +528,37 @@ void ProjectTabs::set_resource_policy(const std::string &json) {
   next = sputnik::notebook::parse_project_document(sputnik::notebook::serialize_project_document(next));
   sputnik::notebook::validate_project_document(next);
   sputnik::notebook::save_project(&project_, next);
+}
+
+void ProjectTabs::set_bookmarks(const std::string &json) {
+  require_idle();
+  if (const auto previous = bookmarks(); previous && *previous == json) return;
+  if (json.empty() || json.size() > 6 * 1024 * 1024 || json.front() != '[' || json.back() != ']')
+    throw std::invalid_argument("bookmarks must be a JSON array up to 6 MiB");
+  auto next = project_.document;
+  next.extra["bookmarks"] = json;
+  // Validate before changing the host document. Unknown root fields and exact
+  // numeric spellings pass through the normal notebook serializer intact.
+  (void)sputnik::notebook::parse_project_document(sputnik::notebook::serialize_project_document(next));
+  bookmarks_ = json;
+}
+
+void ProjectTabs::save_bookmarks() {
+  if (!bookmarks_) return;
+  const auto previous = project_.document.extra.find("bookmarks");
+  if (previous != project_.document.extra.end() && previous->second == *bookmarks_) { bookmarks_.reset(); return; }
+  // A module Save must also publish notebook metadata, preserving dirty sheet
+  // sources that are still held only by their sessions.
+  auto next = project_.document;
+  next.extra["bookmarks"] = *bookmarks_;
+  sputnik::notebook::save_project(&project_, next);
+  bookmarks_.reset();
+}
+
+const std::string *ProjectTabs::bookmarks() const noexcept {
+  if (bookmarks_) return &*bookmarks_;
+  const auto found = project_.document.extra.find("bookmarks");
+  return found == project_.document.extra.end() ? nullptr : &found->second;
 }
 
 void ProjectTabs::set_retain_cell_results(bool enabled) {
@@ -896,6 +930,59 @@ void ProjectTabs::rename_sheet(const std::string &id, const std::string &title) 
     tab->session.project_label = next.title + "/" + title;
 }
 
+namespace {
+template <class T>
+bool move_project_item(std::vector<T> &items, const std::string &id,
+                       const std::string &target) {
+  const auto from = std::find_if(items.begin(), items.end(), [&](const auto &item) { return item.id == id; });
+  const auto to = std::find_if(items.begin(), items.end(), [&](const auto &item) { return item.id == target; });
+  if (from == items.end() || to == items.end())
+    throw std::invalid_argument("unknown sidebar item");
+  if (from == to) return false;
+  if (from < to) std::rotate(from, from + 1, to + 1);
+  else std::rotate(to, from, from + 1);
+  return true;
+}
+}
+
+void ProjectTabs::move_sheet(const std::string &id, const std::string &target) {
+  require_idle();
+  auto next = project_.document;
+  if (!move_project_item(next.sheets, id, target)) return;
+  ProjectTab *selected = tabs_[selected_].get();
+  const auto publish = [&] {
+    // Reorder owners, never Sessions: workers and drafts retain their identities.
+    const auto find_tab = [&](const std::string &sheet) {
+      return std::find_if(tabs_.begin(), tabs_.end(), [&](const auto &tab) {
+        return !tab->module && tab->session.project_sheet_id == sheet;
+      });
+    };
+    const auto from = find_tab(id), to = find_tab(target);
+    if (from < to) std::rotate(from, from + 1, to + 1);
+    else std::rotate(to, from, from + 1);
+    selected_ = static_cast<std::size_t>(std::find_if(tabs_.begin(), tabs_.end(),
+        [&](const auto &tab) { return tab.get() == selected; }) - tabs_.begin());
+  };
+  try {
+    sputnik::notebook::save_project(&project_, next);
+  } catch (...) {
+    // A directory-sync failure can follow a committed manifest rename.
+    const auto found = std::find_if(next.sheets.begin(), next.sheets.end(),
+        [&](const auto &sheet) { return sheet.id == id; });
+    const auto index = static_cast<std::size_t>(found - next.sheets.begin());
+    if (project_.document.sheets[index].id == id) publish();
+    throw;
+  }
+  publish();
+}
+
+void ProjectTabs::move_board(const std::string &id, const std::string &target) {
+  require_idle();
+  auto next = project_.document;
+  if (move_project_item(next.boards, id, target))
+    sputnik::notebook::save_project(&project_, next);
+}
+
 std::unique_ptr<ProjectTab> ProjectTabs::make_sheet_tab(const sputnik::notebook::ProjectSheet &sheet) {
   auto tab = std::make_unique<ProjectTab>();
   tab->session.project_sheet_id = sheet.id;
@@ -1219,8 +1306,9 @@ void ProjectTabs::propagate_exports(const SheetRun &run,
 
 void ProjectTabs::create_module(const std::string &id) {
   require_idle();
-  validate_new_tab_id(id);
-  const sputnik::notebook::ProjectModule entry{id, "modules/" + id + ".s", {}};
+  if (!sputnik::notebook::is_project_module_id(id))
+    throw std::invalid_argument("Use dot-separated module identifiers.");
+  const sputnik::notebook::ProjectModule entry{id, "modules/" + sputnik::notebook::project_module_source_name(id) + ".s", {}};
   const std::string source = "package " + id + "\n";
   auto preview = project_;
   preview.document.modules.push_back(entry);
@@ -1238,6 +1326,7 @@ void ProjectTabs::create_module(const std::string &id) {
   const auto publish = [&] {
     tabs_.push_back(std::move(tab));
     selected_ = tabs_.size() - 1U;
+    sort_module_tabs();
   };
   try {
     (void)sputnik::notebook::create_project_module(&project_, entry, source);
@@ -1268,8 +1357,9 @@ void ProjectTabs::rename_module(const std::string &id, const std::string &name) 
     if (!separator || !next_separator) replacement.push_back(next_separator ? '_' : ch);
     separator = next_separator;
   }
-  if (replacement.size() > 64U) throw std::invalid_argument("Use a module name of up to 64 characters.");
-  validate_new_tab_id(replacement);
+  if (replacement.size() > 256U) throw std::invalid_argument("Use a module name of up to 256 characters.");
+  if (!sputnik::notebook::is_project_module_id(replacement))
+    throw std::invalid_argument("Use dot-separated module identifiers.");
   auto &tab = **found;
   if (tab.session.cells.size() != 1U)
     throw std::runtime_error("module editor requires one source buffer");
@@ -1278,15 +1368,21 @@ void ProjectTabs::rename_module(const std::string &id, const std::string &name) 
   for (std::size_t i = 0; i + 1 < lexed.tokens.size(); ++i) {
     if (lexed.tokens[i].kind != sputnik::lexer::TokenKind::KeywordPackage) continue;
     const auto &token = lexed.tokens[i + 1];
-    if (token.kind == sputnik::lexer::TokenKind::Identifier && token.lexeme == id)
-      source.replace(token.span.start.offset, token.span.end.offset - token.span.start.offset, replacement);
+    std::size_t last = i + 1;
+    std::string declared = token.lexeme;
+    while (last + 2 < lexed.tokens.size() && lexed.tokens[last + 1].lexeme == "." &&
+           lexed.tokens[last + 2].kind == sputnik::lexer::TokenKind::Identifier) {
+      last += 2;
+      declared += "." + lexed.tokens[last].lexeme;
+    }
+    if (token.kind == sputnik::lexer::TokenKind::Identifier && declared == id)
+      source.replace(token.span.start.offset, lexed.tokens[last].span.end.offset - token.span.start.offset, replacement);
     break;
   }
   auto module = *tab.module;
   // Allocate the editor state before crossing the manifest commit boundary.
   auto label = project_.document.title + "/module:" + replacement;
-  auto module_path = (std::filesystem::path(module.path).parent_path() /
-      (replacement + std::filesystem::path(module.path).extension().string())).generic_string();
+  auto module_path = sputnik::notebook::renamed_project_module_path(module, replacement);
   auto editor_id = replacement;
   const auto publish = [&] {
     tab.module = std::move(module);
@@ -1297,6 +1393,7 @@ void ProjectTabs::rename_module(const std::string &id, const std::string &name) 
     tab.session.cells.front().dirty = true;
     tab.session.document_dirty = false;
     for (const auto &sheet : tabs_) if (!sheet->module) sheet->session.environment_stale = true;
+    sort_module_tabs();
   };
   try {
     sputnik::notebook::rename_project_module(&project_, &module, replacement, source);
@@ -1306,6 +1403,25 @@ void ProjectTabs::rename_module(const std::string &id, const std::string &name) 
     throw;
   }
   publish();
+}
+
+void ProjectTabs::sort_module_tabs() noexcept {
+  auto *selected = tabs_[selected_].get();
+  const auto less = [](const std::string &a, const std::string &b) {
+    const auto fold = [](char c) { return c >= 'A' && c <= 'Z' ? char(c + 'a' - 'A') : c; };
+    for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+      if (fold(a[i]) != fold(b[i])) return fold(a[i]) < fold(b[i]);
+    }
+    return a.size() != b.size() ? a.size() < b.size() : a < b;
+  };
+  // Swap only module slots, preserving sheet order and stable Session objects.
+  for (std::size_t i = 0; i < tabs_.size(); ++i) {
+    if (!tabs_[i]->module) continue;
+    for (std::size_t j = i + 1; j < tabs_.size(); ++j)
+      if (tabs_[j]->module && less(tabs_[j]->module->id, tabs_[i]->module->id))
+        tabs_[i].swap(tabs_[j]);
+  }
+  for (std::size_t i = 0; i < tabs_.size(); ++i) if (tabs_[i].get() == selected) selected_ = i;
 }
 
 bool ProjectTabs::set_auto_import(const std::string &module_id, bool enabled) {

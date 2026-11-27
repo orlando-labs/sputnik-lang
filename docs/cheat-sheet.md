@@ -24,16 +24,18 @@ Only `false` and `null` are falsy: `0`, `""`, `[]`, `{}` are truthy. Names may e
 | Arithmetic | `+ - * / // % **`; `//` floors; `**` associates right: `2 ** 3 ** 2 == 512`; `-2 ** 2 == -4` |
 | Compare / match | `== != < <= > >=`; `T === value` tests a type/matcher |
 | Bit operations | `& \| ^ << >>`; `^` is XOR, not power |
-| Logic | `not`, `and`, `or`; that precedence order; `and`/`or` short-circuit and return operands |
+| Logic | `not`, `and`, `or`, `??`; that precedence order, above assignment; `and`/`or`/`??` short-circuit and return operands |
 | Membership | `x in xs`; `key in map`; `"sub" in text` → receiver's `contains?` |
 | Membership method | `x.in?(container)` → `container.contains?(x)`; exactly one container, `Bool` result |
 | Value alternatives | `x.one_of?(a, b)` / `x.one_of?(*targets)` → receiver-side `==`, short-circuit; no targets → `false` |
-| Default only for null | `value ?? fallback` (preserves `false` and `0`; specified, but see local binary note below) |
+| Default only for null | `value ?? fallback`; preserves `false`, `0`, empty strings and collections; evaluates `fallback` only for `null` |
 | Default for falsy | `value or fallback` |
 | Assign a null default | `value ?= fallback`; preserves `false`, `0`, empty strings and collections |
 | Assign a falsy default | `value or= fallback`; replaces `false` and `null` |
 | Explicit absence | `text.trimmed.presence() or "anonymous"`; `xs.nonempty() or defaults`; `n.nonzero() or 100` |
 | Last result | `$_` is read-only, scoped to the current callable/block; expression statements **including assignments and logging** update it |
+
+`??` evaluates its left operand once and checks primitive `null`, without calling `==` or `null?`. It associates right: `a ?? b ?? c` means `a ?? (b ?? c)`; `a ?? b or c` means `a ?? (b or c)`. Compact `x??y` is allowed; write `ready? ?? fallback` for predicate names. Intermediate operands preserve `$_`. An indented continuation may start with `and`, `or` or `??`.
 
 Multiline string-tag macros can repeat a template region at runtime:
 
@@ -465,7 +467,7 @@ GPU package does not require a lock to import.
 
 These extend the everyday core; availability depends on the selected toolchain/host.
 
-**Local binary note:** the checked `build/sputnik` parses the main examples, but rejects the specified `??` operator and root `async |task|:` form. For a null-only default today, bind once and use `if value == null then fallback else value`; the imported `task.async` / `task.spawn` API provides the current task spelling. Spec coverage is not a promise of full runtime/profile support.
+**Local binary note:** the checked `build/sputnik` rejects the specified root `async |task|:` form; the imported `task.async` / `task.spawn` API provides the current task spelling. Spec coverage is not a promise of full runtime/profile support.
 
 | Profile | Compact surface |
 | --- | --- |

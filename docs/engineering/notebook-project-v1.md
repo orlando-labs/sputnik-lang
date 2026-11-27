@@ -33,7 +33,7 @@ From the `sputnik-lang` repository root:
 `--new-project` creates a new directory and exits; it never overwrites an
 existing directory. `--project` (or a positional directory argument) opens the
 project's sheets and declared modules as tabs. **F7/F8** selects the previous/
-next tab, wrapping in manifest order: sheets first, then modules. Switching
+next tab, wrapping through sheets in manifest order and modules alphabetically. Switching
 preserves source, cursor, edit mode, results and the existing backend; it never
 saves or evaluates code. `--sheet`/`--module` selects the initial tab without
 changing the document's default `active_sheet`.
@@ -56,14 +56,24 @@ auto-import models off
 
 Enter explicitly saves the requested **structure change**, without saving any
 existing tab's unsaved source. Esc cancels; Backspace edits the input and Ctrl-U
-clears it. New IDs must match `[A-Za-z_][A-Za-z0-9_]*`; sheet titles may contain
+clears it. New sheet IDs must match `[A-Za-z_][A-Za-z0-9_]*`; module IDs may
+contain dot-separated identifiers, such as `models.image.encoder`. Sheet titles may contain
 spaces and Unicode. `new-sheet` creates and selects a sheet with one empty Watch
 cell, after other sheets and before modules. Its title defaults to the ID.
-`new-module` exclusively creates `modules/<id>.s`, initially containing only
+`new-module` exclusively creates `modules/<id>.s` (dots become subdirectories), initially containing only
 `package <id>`, and selects its full-profile editor at the end of that line.
 Existing files and IDs are never replaced. Creating a module does not enable
 auto-import; `auto-import <id> on` appends it to the ordered ambient roots, and
 `off` removes it. The selected module's tab strip shows the saved setting.
+
+Both graphical hosts show an alphabetic, collapsible module directory tree.
+`models.image.encoder` is stored in `modules/models/image/encoder.s` and is
+imported with `from models.image.encoder import name` or `import models.image.encoder`.
+An omitted `package` uses the manifest ID; an explicit package must match it.
+Notebook modules without an explicit `export` declaration export their public
+top-level functions, classes and mixins. `_` helpers and imported names stay
+private. Any explicit export list takes precedence, including aliases and
+explicit re-exports. Auto-import selection and ambiguity checks are unchanged.
 
 These commands preserve other Sessions, buffers, results and runtime grants,
 and do not change the default `active_sheet` or the applied environment

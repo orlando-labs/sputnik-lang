@@ -361,6 +361,17 @@ all: build
 
 build: $(BUILD_DIR)/sputnik $(BUILD_DIR)/isputnik
 
+.PHONY: test-null-coalescing
+test: test-null-coalescing
+test-null-coalescing: $(BUILD_DIR)/sputnik
+	mkdir -p $(BUILD_DIR)/null-coalescing
+	$(BUILD_DIR)/sputnik tests/fixtures/null_coalescing/main.s > $(BUILD_DIR)/null-coalescing/vm.out
+	grep -q '^PASS null coalescing VM/native$$' $(BUILD_DIR)/null-coalescing/vm.out
+	$(BUILD_DIR)/sputnik build tests/fixtures/null_coalescing/main.s --entry init --require-full-native -o $(BUILD_DIR)/null-coalescing/native > $(BUILD_DIR)/null-coalescing/build.json
+	grep -q '"native_full_coverage": true' $(BUILD_DIR)/null-coalescing/build.json
+	$(BUILD_DIR)/null-coalescing/native > $(BUILD_DIR)/null-coalescing/native.out
+	cmp $(BUILD_DIR)/null-coalescing/vm.out $(BUILD_DIR)/null-coalescing/native.out
+
 .PHONY: build-tests runtime
 build-tests: build $(BUILD_DIR)/sputniktest $(BUILD_DIR)/system_tests $(BUILD_DIR)/stdlib_system_tests $(BUILD_DIR)/lexer_tests $(BUILD_DIR)/parser_tests $(BUILD_DIR)/binder_tests $(BUILD_DIR)/checker_tests $(BUILD_DIR)/wasm_accel_tests $(BUILD_DIR)/modern_profile_tests $(BUILD_DIR)/build_tests $(BUILD_DIR)/hir_tests $(BUILD_DIR)/mir_tests $(BUILD_DIR)/native_tests $(BUILD_DIR)/frozen_image_tests $(BUILD_DIR)/bytecode_tests $(BUILD_DIR)/emitter_tests $(BUILD_DIR)/vm_tests $(BUILD_DIR)/stdlib_collections_tests $(BUILD_DIR)/stdlib_task_tests $(BUILD_DIR)/stdlib_registry_tests $(BUILD_DIR)/stdlib_json_tests $(BUILD_DIR)/stdlib_codecs_tests $(BUILD_DIR)/stdlib_digest_tests $(BUILD_DIR)/stdlib_signature_tests $(BUILD_DIR)/stdlib_benchmark_tests $(BUILD_DIR)/stdlib_secure_random_tests $(BUILD_DIR)/stdlib_bool_tests $(BUILD_DIR)/stdlib_argparser_tests $(BUILD_DIR)/stdlib_regexp_tests $(BUILD_DIR)/stdlib_uuid_tests $(BUILD_DIR)/stdlib_time_tests $(BUILD_DIR)/stdlib_url_tests $(BUILD_DIR)/stdlib_yaml_tests $(BUILD_DIR)/sputnik_ext_tests $(BUILD_DIR)/io_tests $(BUILD_DIR)/http_codec_tests $(BUILD_DIR)/net_http_tests $(BUILD_DIR)/net_http_tcp_tests $(BUILD_DIR)/module_loader_tests $(BUILD_DIR)/package_tests $(BUILD_DIR)/graph_linker_tests
 
@@ -1010,6 +1021,16 @@ test-native-dispatch-cache: $(BUILD_DIR)/sputnik
 	$(BUILD_DIR)/sputnik build tests/fixtures/native_dispatch_cache/sputnik.build.json --target native --require-full-native --out-dir $(BUILD_DIR)/native_dispatch_cache/native > $(BUILD_DIR)/native_dispatch_cache/build.json
 	$(BUILD_DIR)/native_dispatch_cache/native/native.dispatch_cache > $(BUILD_DIR)/native_dispatch_cache/native.out
 	grep -q '^PASS native dispatch cache$$' $(BUILD_DIR)/native_dispatch_cache/native.out
+
+.PHONY: test-text-output
+test-text-output: $(BUILD_DIR)/sputnik
+	mkdir -p $(BUILD_DIR)/native_text_output
+	$(BUILD_DIR)/sputnik run tests/fixtures/native_text_output/sputnik.build.json --grant ffi > $(BUILD_DIR)/native_text_output/vm.out
+	grep -q '^PASS atomic text output$$' $(BUILD_DIR)/native_text_output/vm.out
+	$(BUILD_DIR)/sputnik build tests/fixtures/native_text_output/sputnik.build.json --target native --require-full-native --out-dir $(BUILD_DIR)/native_text_output/native > $(BUILD_DIR)/native_text_output/build.json
+	$(BUILD_DIR)/native_text_output/native/test.text_output > $(BUILD_DIR)/native_text_output/native.out
+	grep -q '^PASS atomic text output$$' $(BUILD_DIR)/native_text_output/native.out
+test: test-text-output
 
 .PHONY: test-native-call-buffers
 test-native-call-buffers: $(BUILD_DIR)/sputnik

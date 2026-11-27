@@ -4407,6 +4407,19 @@ std::uint32_t CodeEmitter::compile_logical(const ast::Expr &expr) {
 
   const std::uint32_t left_reg = compile_expr(*left);
   emit_instruction(Opcode::Move, {{dst, false}, {left_reg, false}}, left->span);
+  const bool coalesce = string_field(expr, "op") == "??";
+  if (coalesce) {
+    const std::size_t jump_right = emit_instruction(
+        Opcode::JumpIfNull, {{left_reg, false}, {-1, true}}, expr.span);
+    const std::size_t jump_end =
+        emit_instruction(Opcode::Jump, {{-1, true}}, expr.span);
+    patch_operand(jump_right, 1, current_pc(), false);
+    const std::uint32_t right_reg = compile_expr(*right);
+    emit_instruction(Opcode::Move, {{dst, false}, {right_reg, false}},
+                     right->span);
+    patch_operand(jump_end, 0, current_pc(), false);
+    return dst;
+  }
   const Opcode jump_opcode = string_field(expr, "op") == "or"
                                  ? Opcode::JumpIfTrue
                                  : Opcode::JumpIfFalse;

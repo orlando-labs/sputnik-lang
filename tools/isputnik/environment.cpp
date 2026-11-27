@@ -245,7 +245,7 @@ BundledEnvironmentPreparation prepare_bundled_environment(
     std::vector<ImportReference> imports;
     try {
       if (source) {
-        compiled = compile_source_text(source->source, source->path, source->id);
+        compiled = compile_source_text(source->source, source->path, source->id, source->notebook_auto_exports);
         imports = source_imports(source->source, source->path, source->id);
       }
       else {

@@ -1492,7 +1492,7 @@ EvalView evaluate_source_for_cell(const std::vector<Cell> &cells,
     *compiled_ok = false;
   }
   CompileResult compiled =
-      compile_source_text(source, source_path, module_name_override);
+      compile_source_text(source, source_path, module_name_override, !module_name_override.empty());
   if (!compiled.ok) {
     view.error = compiled.error;
     view.error_ranges =
@@ -2029,7 +2029,8 @@ verified_notebook_image(const sputnik::bytecode::BcModule &candidate,
 
 CompileResult compile_source_text(const std::string &source,
                                   const std::string &source_path,
-                                  const std::string &module_name_override) {
+                                  const std::string &module_name_override,
+                                  bool notebook_auto_exports) {
   sputnik::lexer::LexResult lex_result = lex_source(source, source_path);
   if (!lex_result.ok()) {
     return {false,
@@ -2083,6 +2084,32 @@ CompileResult compile_source_text(const std::string &source,
     return {false, {}, "macro expansion error: " + macro_result.error, {}, {}};
   }
   sputnik::ast::expand_quotes(parse_result.items);
+
+  // Notebook modules export their public declarations when no export list is
+  // supplied. Keep imports and underscore helpers private; an explicit export
+  // statement remains the complete, authoritative interface.
+  if (notebook_auto_exports && std::none_of(parse_result.items.begin(), parse_result.items.end(),
+      [](const auto &item) { return item && item->kind == "AstExportStmt"; })) {
+    std::vector<std::unique_ptr<sputnik::ast::Expr>> exports;
+    std::set<std::string> names;
+    for (const auto &item : parse_result.items) {
+      if (!item || (item->kind != "AstDefStmt" && item->kind != "AstClauseDef" &&
+                    item->kind != "AstClassDef" && item->kind != "AstMixinDef")) continue;
+      for (const auto &field : item->string_fields) {
+        if (field.name != "name" || field.value.empty() || field.value.front() == '_' ||
+            !names.insert(field.value).second) continue;
+        auto entry = sputnik::ast::make_expr("AstExportItem", item->span);
+        entry->string_field("local_name", field.value);
+        entry->string_field("public_name", field.value);
+        exports.push_back(std::move(entry));
+      }
+    }
+    if (!exports.empty()) {
+      auto statement = sputnik::ast::make_expr("AstExportStmt", exports.front()->span);
+      statement->list_field("items", std::move(exports));
+      parse_result.items.push_back(std::move(statement));
+    }
+  }
 
   sputnik::binder::BindResult bind_result =
       sputnik::binder::bind_module(parse_result.items, module_name);

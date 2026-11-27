@@ -63,6 +63,7 @@ struct NotebookDisplay {
   // Bounded JSON, inert data only; empty for raster-only/3D/older renderers.
   std::string plot_scene;
   std::string id;
+  bool shadow = false;
   std::size_t storage_bytes() const { return bytes.size() + plot_scene.size(); }
 };
 

@@ -427,13 +427,42 @@
       const auto key = notebook_order(order.value_or(Value::integer(0)), 0, remaining);
       if (!args[0].is_instance_object() || !args[0].as_instance_object())
         throw std::invalid_argument("notebook.show currently supports plot Figure, Figure3D, PNG Rendered and notebook.ui.DataTableView objects");
-      const auto object = args[0].as_instance_object();
-      const auto name = class_name_for_index(object->class_index).value_or("");
-      if (!ensure_lifecycle_access(frame, args[0])) return SendStatus::Faulted;
+      Value shown = args[0];
+      Value figure_legend = Value::null();
+      if (!ensure_lifecycle_access(frame, shown)) return SendStatus::Faulted;
+      auto object = shown.as_instance_object();
+      auto name = class_name_for_index(object->class_index).value_or("");
+      if (name == "notebook.ui.Figure") {
+        const auto shadow = instance_ivar_value_or_null(object, "shadow");
+        if (!shadow.is_bool()) throw std::invalid_argument("Figure shadow must be Bool");
+        display.shadow = shadow.as_bool();
+        figure_legend = instance_ivar_value_or_null(object, "legend");
+        if (!figure_legend.is_null()) {
+          if (!figure_legend.is_list() || !figure_legend.as_list() || figure_legend.as_list()->items.size() > 64)
+            throw std::invalid_argument("Figure legend must contain at most 64 name/color entries");
+          for (const auto &entry : figure_legend.as_list()->items) {
+            Value name, color; bool has_name = false, has_color = false;
+            if (!stdlib_lookup_string_key(&frame, entry, "name", &name, &has_name) ||
+                !stdlib_lookup_string_key(&frame, entry, "color", &color, &has_color)) return SendStatus::Faulted;
+            const auto label = string_text_from_value(name), ink = string_text_from_value(color);
+            if (!has_name || !has_color || !label || label->size() > 1024 || !ink || ink->size() != 7 ||
+                (*ink)[0] != '#' || ink->find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos)
+              throw std::invalid_argument("Figure legend entries require name and #rrggbb color");
+          }
+        }
+        shown = instance_ivar_value_or_null(object, "source");
+        if (!shown.is_instance_object() || !shown.as_instance_object())
+          throw std::invalid_argument("Figure source must be a plot Figure, Figure3D or PNG Rendered");
+        if (!ensure_lifecycle_access(frame, shown)) return SendStatus::Faulted;
+        object = shown.as_instance_object();
+        name = class_name_for_index(object->class_index).value_or("");
+        if (name == "notebook.ui.AudioPlayer" || name == "notebook.ui.DataTableView")
+          throw std::invalid_argument("Figure source must be plot output");
+      }
       if (name == "notebook.ui.AudioPlayer" || (audio_short && name == "audio.AudioTrack")) {
         const auto *method = find_method_for_dispatch(frame, object->class_index, "notebook_audio", kMethodFlagInstance);
         if (!method) throw std::invalid_argument("audio object is missing notebook_audio()");
-        auto spec = execute_method_to_value(frame, *method, {}, {}, args[0], Value::null(), "notebook audio");
+        auto spec = execute_method_to_value(frame, *method, {}, {}, shown, Value::null(), "notebook audio");
         if (!spec) return SendStatus::Faulted;
         auto field = [&](const char *key, Value fallback) {
           if (audio_short) if (auto value = keyword_arg_value(kw_args, key)) return *value;
@@ -476,7 +505,7 @@
         const auto *method = find_method_for_dispatch(frame, object->class_index, "notebook_table", kMethodFlagInstance);
         if (fault_) return SendStatus::Faulted;
         if (!method) throw std::invalid_argument("DataTableView is missing notebook_table()");
-        auto spec = execute_method_to_value(frame, *method, {}, {}, args[0], Value::null(), "notebook.show table");
+        auto spec = execute_method_to_value(frame, *method, {}, {}, shown, Value::null(), "notebook.show table");
         if (!spec) return SendStatus::Faulted;
         Value rows, columns;
         bool found_rows = false, found_columns = false;
@@ -530,7 +559,7 @@
         if (!method) throw std::invalid_argument("plot figure is missing bytes(format:)");
         const std::vector<std::pair<std::uint32_t, Value>> keywords = {
             {intern_runtime_symbol("format"), Value::symbol(intern_runtime_symbol("png"))}};
-        auto rendered = execute_method_to_value(frame, *method, {}, keywords, args[0], Value::null(), "notebook.show rendering");
+        auto rendered = execute_method_to_value(frame, *method, {}, keywords, shown, Value::null(), "notebook.show rendering");
         if (!rendered) return SendStatus::Faulted;
         png = std::move(*rendered);
       }
@@ -550,7 +579,7 @@
         const auto *scene_method = find_method_for_dispatch(frame, object->class_index, "notebook_scene", kMethodFlagInstance);
         if (fault_) return SendStatus::Faulted;
         if (scene_method) {
-          auto scene = execute_method_to_value(frame, *scene_method, {}, {}, args[0], Value::null(), "notebook.show scene");
+          auto scene = execute_method_to_value(frame, *scene_method, {}, {}, shown, Value::null(), "notebook.show scene");
           if (!scene) return SendStatus::Faulted;
           std::size_t nodes = 0, estimated_bytes = 0;
           // Large/unknown scenes retain their PNG; interactive viewing is an
@@ -561,6 +590,14 @@
           }
         }
       }
+      }
+      if (!figure_legend.is_null() && !figure_legend.as_list()->items.empty()) {
+        if (display.plot_scene.empty()) throw std::invalid_argument("Figure legend requires an interactive 2D plot source");
+        std::string legend_json;
+        if (!http_json_generate_text(frame, figure_legend, &legend_json)) return SendStatus::Faulted;
+        if (display.plot_scene.back() != '}') throw std::invalid_argument("invalid plot scene");
+        display.plot_scene.pop_back();
+        display.plot_scene += ",\"legend\":" + legend_json + '}';
       }
       display.id = live_id;
       if (live) {

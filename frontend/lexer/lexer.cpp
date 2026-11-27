@@ -178,7 +178,12 @@ LexResult Lexer::lex() {
       break;
     case '?':
       advance();
-      emit(TokenKind::Question, start, "?");
+      if (!at_end() && current() == '?') {
+        advance();
+        emit(TokenKind::QuestionQuestion, start, "??");
+      } else {
+        emit(TokenKind::Question, start, "?");
+      }
       break;
     case '+':
       advance();
@@ -298,7 +303,7 @@ LexResult Lexer::lex() {
         const bool valid_index = !has_index || text[3] != '0';
         // '!=' is an operator, not an identifier suffix.
         const bool invalid_suffix =
-            (current() == '?' && peek() != '=') ||
+            (current() == '?' && peek() != '=' && peek() != '?') ||
             (current() == '!' && peek() != '=');
         const bool valid_boundary =
             at_end() || (!is_identifier_part_at(index_) && !invalid_suffix);
@@ -597,8 +602,11 @@ void Lexer::lex_identifier_or_keyword() {
     advance();
   }
 
-  // Adjacent `?=` is conditional assignment, not a predicate-name suffix.
-  if (!at_end() && ((current() == '?' && peek() != '=') || current() == '!')) {
+  // `?=` and `??` start operators, except `ready??=` retains the predicate
+  // suffix and its existing `?=` assignment spelling.
+  if (!at_end() &&
+      ((current() == '?' && peek() != '=' &&
+        (peek() != '?' || peek(2) == '=')) || current() == '!')) {
     const char suffix = current();
     advance();
     if (!at_end() && is_identifier_part_at(index_)) {

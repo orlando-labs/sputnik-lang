@@ -1,6 +1,16 @@
 package notebook.ui
 
 export publish_point, image, publish_image, publish_images, add_image, clear_images, read_image, read_images, DataTableView, AudioPlayer
+export Figure
+
+# Host decoration only: the source's bytes, dimensions and exports stay intact.
+class Figure:
+  attr source
+  attr shadow
+  attr legend
+
+  def init(@source, @shadow: false, @legend: null):
+    raise ArgumentError("Figure shadow must be Bool") unless Bool === @shadow
 
 class AudioPlayerHandle:
   def init(@scope, @cell, @channel): null

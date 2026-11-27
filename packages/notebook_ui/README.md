@@ -1,5 +1,27 @@
 # Notebook UI channels
 
+`Figure(source, shadow: true)` adds a soft shadow below a plot in the notebook
+viewer. The source can be a plot Figure, Figure3D, or PNG Rendered:
+
+```sputnik
+import plot
+from notebook.ui import Figure
+
+p = plot.figure().line([[0, 1], [1, 2]])
+notebook.show(Figure(p, shadow: true), id: "curve")
+p.save("curve.png")  # Original size and pixels, without the viewer's shadow.
+```
+
+The same property applies on sheets and boards, including live updates. The
+board component inspector offers **Figure shadow → From figure / On / Off**;
+an explicit board value overrides the published setting for that component.
+Saving, sharing, and importing image files never bake in this decoration.
+
+For an attached legend, pass `legend: [{name: "train", color: "#a7513f"}]`
+to `Figure`. This keeps the source as a numerical interactive scene; it does
+not flatten the plot into an image. The host redraws the legend independently
+of the selected axes, and includes it when saving the current view as PNG.
+
 `DataTableView` separates tabular data from publication and supports text exports:
 
 ```sputnik

@@ -2247,7 +2247,7 @@ private:
     }
     if (expr.kind == "AstBinary") {
       const std::string op = string_value(expr, "op");
-      if (op == "and" || op == "or") {
+      if (op == "and" || op == "or" || op == "??") {
         auto node = make_node("HLogical", expr.span);
         node->string_field("op", op);
         node->node_field("left",

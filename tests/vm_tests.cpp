@@ -1849,6 +1849,79 @@ void test_runtime_text_output_helpers_and_io_sinks() {
          "pretty stringify should honor max_items");
 }
 
+void test_runtime_text_output_atomicity() {
+  using sputnik::runtime::RuntimeOutputScope;
+  using sputnik::runtime::RuntimeTextWriter;
+  struct Case {
+    std::string source;
+    std::vector<std::string> output;
+  };
+  const std::vector<Case> cases = {
+      {"print(\"hello\")\n", {"hello\n"}},
+      {"print(\"left\", \"right\")\n", {"left\nright\n"}},
+      {"print(\"a\\nb\")\n", {"a\nb\n"}},
+      {"print(\"\")\nprint()\n", {"\n", "\n"}},
+      {"p(\"debug\", 2)\n", {"\"debug\"\n2\n"}},
+      {"pp([1, 2])\n", {"[\n  1,\n  2,\n]\n"}},
+      {"p()\npp()\n", {}},
+      {"printer = &print\nprinter(\"callable\")\n", {"callable\n"}},
+      {"print(\"explicit\", to: io.stdout())\n", {"explicit\n"}},
+      {"io.stdout().write_line(\"writer\")\n"
+       "io.stdout().write_line()\n", {"writer\n", "\n"}},
+  };
+  for (const auto &test : cases) {
+    const auto emitted = emit_ok(test.source);
+    const auto writer = RuntimeTextWriter::cell_stream("stdout");
+    RuntimeOutputScope scope(writer, {});
+    const auto exec = sputnik::runtime::execute_code(
+        emitted.module, emitted.module.init.entry_code_id);
+    expect(exec.ok(), "atomic output execution failed: " + test.source);
+    const auto events = writer->events();
+    expect(events.size() == test.output.size(),
+           "each output call must publish one event: " + test.source);
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      expect(events[i].stream == "stdout" && events[i].text == test.output[i],
+             "output event must contain the entire call: " + test.source);
+    }
+  }
+
+  // Share the actual writer between native threads and task executions.
+  const auto writer = RuntimeTextWriter::cell_stream("stdout");
+  constexpr int count = 64;
+  std::vector<std::thread> threads;
+  std::vector<std::string> expected;
+  for (int worker = 0; worker < 4; ++worker) {
+    const auto line = "worker-" + std::to_string(worker);
+    for (int i = 0; i < count; ++i) expected.push_back(line + '\n');
+    threads.emplace_back([writer, line] {
+      for (int i = 0; i < count; ++i)
+        expect(writer->write_line(line).ok, "concurrent line write failed");
+    });
+  }
+  const auto emitted = emit_ok("import task\n"
+      "handles = (0...4).map |worker|:\n"
+      "  task.spawn:\n"
+      "    64.times |i|: print(\"task #{worker}:#{i}\", \"end\")\n"
+      "handles.each |handle|: handle.wait()\n");
+  {
+    RuntimeOutputScope scope(writer, {});
+    const auto exec = sputnik::runtime::execute_code(
+        emitted.module, emitted.module.init.entry_code_id);
+    expect(exec.ok(), "concurrent task printing failed");
+  }
+  for (auto &thread : threads) thread.join();
+  for (int worker = 0; worker < 4; ++worker)
+    for (int i = 0; i < count; ++i)
+      expected.push_back("task " + std::to_string(worker) + ':' +
+                         std::to_string(i) + "\nend\n");
+  std::vector<std::string> actual;
+  for (const auto &event : writer->events()) actual.push_back(event.text);
+  std::sort(actual.begin(), actual.end());
+  std::sort(expected.begin(), expected.end());
+  expect(actual == expected,
+         "concurrent output must retain complete calls without interleaving");
+}
+
 void test_runtime_logger_source_surface_and_annotations() {
   sputnik::bytecode::EmitResult emit_result = emit_ok(
       "import task\n"
@@ -13655,6 +13728,7 @@ int main() {
   test_runtime_string_interpolation_and_conversions();
   test_runtime_present_absent_predicates();
   test_runtime_text_output_helpers_and_io_sinks();
+  test_runtime_text_output_atomicity();
   test_runtime_logger_source_surface_and_annotations();
   test_runtime_logger_parallel_native_threads_and_tasks();
   test_runtime_io_v2_source_surface();

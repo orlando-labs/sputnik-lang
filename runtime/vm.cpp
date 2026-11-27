@@ -16512,19 +16512,21 @@ private:
       mode = RuntimeStringifyMode::Pretty;
     }
 
+    // Build the complete call before publishing so other tasks cannot insert
+    // output between arguments or between a value and its terminating newline.
+    std::string output;
     if (kind == RuntimeNativeFunctionKind::Print && args.empty()) {
-      if (!set_fault_from_text_write_result(frame, writer->write_str("\n"))) {
-        return SendStatus::Faulted;
-      }
+      output = "\n";
     } else {
       for (const Value &arg : args) {
-        const std::string text = runtime_stringify_value(
+        output += runtime_stringify_value(
             arg, mode, &module_, &runtime_strings_, &runtime_symbols_, options);
-        if (!set_fault_from_text_write_result(frame, writer->write_str(text)) ||
-            !set_fault_from_text_write_result(frame, writer->write_str("\n"))) {
-          return SendStatus::Faulted;
-        }
+        output.push_back('\n');
       }
+    }
+    if (!output.empty() &&
+        !set_fault_from_text_write_result(frame, writer->write_str(output))) {
+      return SendStatus::Faulted;
     }
 
     if (kind == RuntimeNativeFunctionKind::Print || args.empty()) {

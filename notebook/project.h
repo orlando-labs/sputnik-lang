@@ -65,6 +65,10 @@ struct ProjectModule {
   ProjectExtraFields extra;
 };
 
+// Module namespaces use dot-separated identifiers; file paths use slashes.
+bool is_project_module_id(const std::string &id);
+std::string project_module_source_name(std::string id);
+
 struct ProjectInput {
   std::string id, title;
   std::string type = "number"; // number, integer, boolean, string, range
@@ -270,9 +274,12 @@ LoadedProjectModule create_project_module(LoadedProject *project,
                                           const std::string &source);
 
 // Publish the renamed source before its manifest mapping, then remove the old
-// member. The new filename uses id with the existing directory and extension.
+// member. Dots in id become subdirectories below the existing namespace root;
+// legacy file mappings retain their containing directory and source extension.
 // Source conflicts and existing destinations are rejected without replacement.
 // Baselines advance at manifest commit, including on a later cleanup failure.
+std::string renamed_project_module_path(const LoadedProjectModule &module,
+                                        const std::string &id);
 void rename_project_module(LoadedProject *project, LoadedProjectModule *module,
                            const std::string &id, const std::string &source);
 

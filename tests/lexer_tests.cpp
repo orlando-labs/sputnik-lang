@@ -243,6 +243,15 @@ void test_w13_comments_ranges_and_numbers() {
 }
 
 void test_new_operator_tokens() {
+  expect_kinds("compact null coalescing", "x??null??false\n",
+               {TokenKind::Identifier, TokenKind::QuestionQuestion,
+                TokenKind::KeywordNull, TokenKind::QuestionQuestion,
+                TokenKind::KeywordFalse, TokenKind::Newline, TokenKind::Eof});
+  expect_identifier_lexemes("predicate coalescing and assignment",
+                            "ready? ?? false\nready??=true\n", {"ready?", "ready?"});
+  expect_kinds("placeholder followed by coalescing", "$it??1\n",
+               {TokenKind::Placeholder, TokenKind::QuestionQuestion,
+                TokenKind::Integer, TokenKind::Newline, TokenKind::Eof});
   expect_kinds("conditional assignment without whitespace", "a?=b or=c\n",
                {TokenKind::Identifier, TokenKind::Question, TokenKind::Equal,
                 TokenKind::Identifier, TokenKind::KeywordOr, TokenKind::Equal,

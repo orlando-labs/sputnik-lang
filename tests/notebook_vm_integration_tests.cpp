@@ -615,6 +615,43 @@ void test_compiled_conditional_assignment_publishes_both_branches() {
   }
 }
 
+void test_compiled_null_coalescing_reads_live_slots() {
+  const std::vector<CellSource> cells{
+      cell(1, "x = false\n"),
+      cell(2, "kept = x ?? (1 // 0)\nfallback = x or 42\n"
+              "missing = null ?? 43\n")};
+  const sputnik::notebook::DependencyGraph graph(cells);
+  NotebookImage image;
+  const auto provider = sputnik::notebook::compile_cell(cells[0], graph, image);
+  const auto consumer = sputnik::notebook::compile_cell(cells[1], graph, image);
+  expect(provider.ok && consumer.ok, "null coalescing source cells compile");
+  const auto decoded = sputnik::bytecode::deserialize_module(
+      sputnik::bytecode::serialize_module(*image.snapshot()));
+  expect(decoded.ok(), "coalescing image survives serialization and verification");
+  std::string error;
+  const auto manifest =
+      sputnik::notebook::vm_notebook_image_manifest(decoded.module, &error);
+  expect(manifest.has_value(), error);
+  RuntimeWorld world(decoded.module);
+  NotebookKernel kernel(cells);
+  NotebookVmCellExecutor provider_executor(
+      &world, provider.code_id, manifest->cell_for_id(1)->descriptors);
+  NotebookVmCellExecutor consumer_executor(
+      &world, consumer.code_id, manifest->cell_for_id(2)->descriptors);
+  expect(kernel.run_cell(1, provider_executor.as_executor()).ok,
+         "coalescing provider publishes false");
+  const auto result = kernel.run_cell(2, consumer_executor.as_executor());
+  expect(result.ok, result.error);
+  const auto kept = kernel.read_slot({2, "kept"});
+  const auto fallback = kernel.read_slot({2, "fallback"});
+  const auto missing = kernel.read_slot({2, "missing"});
+  expect(kept && kept->is_bool() && !kept->as_bool(),
+         "coalescing preserves a false notebook input without evaluating RHS");
+  expect(fallback && fallback->is_integer() && fallback->as_integer() == 42 &&
+             missing && missing->is_integer() && missing->as_integer() == 43,
+         "notebook outputs distinguish falsy and null defaults");
+}
+
 void test_rescue_ensure_publish_notebook_slots() {
   std::vector<CellSource> cells{cell(1,
       "rejected = false\nvalue = 0\ntry:\n  1 // 0\n"
@@ -662,6 +699,7 @@ int main() {
   test_kernel_stores_adapter_runtime_dependencies_transactionally();
   test_compiled_source_runs_through_runtime_and_kernel();
   test_compiled_conditional_assignment_publishes_both_branches();
+  test_compiled_null_coalescing_reads_live_slots();
   test_rescue_ensure_publish_notebook_slots();
   std::cout << "notebook_vm_integration_tests ok\n";
   return 0;

@@ -127,6 +127,8 @@ const char *token_kind_name(TokenKind kind) {
     return "BANG";
   case TokenKind::Question:
     return "QUESTION";
+  case TokenKind::QuestionQuestion:
+    return "QUESTION_QUESTION";
   case TokenKind::Plus:
     return "PLUS";
   case TokenKind::Minus:

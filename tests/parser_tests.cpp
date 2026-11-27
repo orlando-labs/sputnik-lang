@@ -138,6 +138,18 @@ bool has_diagnostic(const sputnik::parser::ParseModuleResult &result,
 }
 
 void test_precedence() {
+  auto coalesce = parse_ok("x = a ?? b ?? c or d and e == f\n");
+  const Expr &value = node_field(*coalesce, "right");
+  expect(string_field(value, "op") == "??", "coalescing binds above assignment");
+  const Expr &right = node_field(value, "right");
+  expect(string_field(right, "op") == "??", "coalescing associates right");
+  const Expr &logical = node_field(right, "right");
+  expect(string_field(logical, "op") == "or", "or binds above coalescing");
+  expect(string_field(node_field(logical, "right"), "op") == "and",
+         "and still binds above or");
+  expect(parse_module_raw("x = null\n  ?? false\n  ?? 1\n").ok(),
+         "coalescing supports indented operator continuation");
+  expect(!parse_raw("a ??\n").ok(), "coalescing requires a right operand");
   std::unique_ptr<Expr> expr = parse_ok("x + 1 * 2\n");
   expect(expr->kind == "AstBinary", "top-level binary");
   expect(string_field(*expr, "op") == "+", "addition remains outer op");

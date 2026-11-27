@@ -51,6 +51,7 @@ enum class TokenKind {
   Caret,
   Bang,
   Question,
+  QuestionQuestion,
 
   Plus,
   Minus,

@@ -974,6 +974,48 @@ void test_module_run_isolated_and_failed_edit_preserves_sheet_environment() {
 }
 
 void test_bundled_module_manifest_id_is_compile_identity() {
+  const std::vector<BundledModuleSource> nested = {
+      {"dir1.dir2.math", "modules/dir1/dir2/math.s", "def value(): 21\ndef _private(): 0\n", false},
+      {"other.math", "modules/other/math.s", "package other.math\nexport value as chosen\ndef value(): 42\ndef hidden(): 0\n", false},
+      {"app.entry", "modules/app/entry.s",
+       "package app.entry\nfrom dir1.dir2.math import value\nfrom other.math import chosen\n"
+       "def answer(): value() + chosen()\nclass Box\nmixin Feature\n", true}};
+  const auto prepared = prepare_bundled_environment(nested);
+  expect(prepared.ok && prepared.import_paths.at("dir1.dir2.math").count("value") &&
+             !prepared.import_paths.at("dir1.dir2.math").count("_private") &&
+             prepared.import_paths.at("other.math").count("chosen") &&
+             !prepared.import_paths.at("other.math").count("hidden") &&
+             !prepared.import_paths.at("other.math").count("value") &&
+             prepared.ambient_constant_paths.at("Box") == "app.entry.Box" &&
+             prepared.ambient_constant_paths.at("Feature") == "app.entry.Feature",
+         "nested modules must retain public autoexports, private helpers, explicit aliases and class/mixin exports");
+  Session nested_session;
+  nested_session.bundled_modules = nested;
+  Cell nested_cell; nested_cell.id = 101; nested_cell.source = "import app.entry\nentry.answer()\n";
+  nested_session.cells.push_back(std::move(nested_cell));
+  evaluate_from(&nested_session, 0, true, false, false);
+  expect(nested_session.cells[0].ok && nested_session.cells[0].result == "63",
+         "same leaf module names in different directories must resolve independently: " +
+             nested_session.environment_error + nested_session.cells[0].error);
+  const auto external = compile_source_text("def hidden(): 0\n", "external.s", "external");
+  expect(external.ok && external.module.exports.empty(),
+         "notebook autoexports must not change installed package compilation");
+  const auto linked = prepare_bundled_environment({{"external", "external.s",
+      "def hidden(): 0\n", true, {}, false}});
+  expect(linked.ok && linked.exports.empty(),
+         "linked source packages must retain explicit export semantics");
+  expect(!prepared.import_paths.at("app.entry").count("value") &&
+             !prepared.import_paths.at("app.entry").count("chosen"),
+         "implicit exports must not re-export imported functions");
+  for (const auto &name : {"_private", "missing"}) {
+    auto invalid = nested;
+    invalid.back().source = "from dir1.dir2.math import " + std::string(name) + "\n";
+    const auto failed = prepare_bundled_environment(invalid);
+    expect(!failed.ok && failed.diagnostics.front().module_id == "app.entry" &&
+               failed.diagnostics.front().message.find(name) != std::string::npos,
+           "nested unavailable imports must retain their owning module diagnostics");
+  }
+
   const CompileResult implicit =
       compile_source_text("value = 1\n", "lib/models.s", "models");
   expect(implicit.ok && implicit.module_name == "models",

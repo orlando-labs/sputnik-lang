@@ -1,0 +1,13 @@
+{
+  "schema": "sputnik.build.v1",
+  "name": "test.text_output",
+  "root": "test.text_output",
+  "profiles": {"required": ["core.v1", "ffi.v1"]},
+  "modules": [{"name": "test.text_output", "path": "main.s"}],
+  "native_extensions": [{
+    "name": "output",
+    "language": "c++",
+    "sources": ["bridge.cpp"],
+    "symbols": [{"logical": "output.capture_one", "symbol": "output_capture_one"}]
+  }]
+}

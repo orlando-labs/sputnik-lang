@@ -287,6 +287,14 @@ void test_document_id_boundaries_and_validation() {
 }
 
 void test_module_and_auto_import_validation() {
+  {
+    auto document = valid_document();
+    document.modules.push_back({"models.image.encoder", "modules/models/image/encoder.s", {}});
+    document.auto_imports = {"models.image.encoder"};
+    expect_documents_equal(sputnik::notebook::parse_project_document(
+        sputnik::notebook::serialize_project_document(document)), document,
+        "nested module identities and auto-imports must round-trip");
+  }
   for (const auto *suffix : {".s", ".spu", ".sputnik"}) {
     ProjectDocument document = valid_document();
     document.modules.push_back(ProjectModule{"core", std::string("modules/core") + suffix, {}});
@@ -305,6 +313,8 @@ void test_module_and_auto_import_validation() {
 
   invalid_module("", "lib/core.s", "empty module id should be rejected");
   invalid_module("1core", "lib/core.s", "module id must be an identifier");
+  for (const auto &id : {".core", "core.", "core..model", "core.1model", "core/../model"})
+    invalid_module(id, "lib/core.s", "namespace segments must be valid nonempty identifiers");
   invalid_module("bad/id", "lib/core.s",
                  "module id punctuation should be rejected");
   invalid_module("core", "", "empty module path should be rejected");

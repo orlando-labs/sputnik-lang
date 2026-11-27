@@ -126,6 +126,9 @@ struct BundledModuleSource {
   bool auto_import = true;
   // Read failures are inert on project open, but diagnosed by explicit Apply.
   std::string load_error = {};
+  // Project-owned modules have an implicit public interface. Linked packages
+  // retain the language's explicit export contract.
+  bool notebook_auto_exports = true;
 };
 
 struct BundledEnvironmentDiagnostic {
@@ -313,7 +316,8 @@ struct EvalView {
 
 CompileResult compile_source_text(const std::string &source,
                                   const std::string &source_path,
-                                  const std::string &module_name_override = {});
+                                  const std::string &module_name_override = {},
+                                  bool notebook_auto_exports = false);
 
 // Source library shipped with the notebook host, independent of installed
 // registry packages and the document's dependency list. Loaded only on Run.

@@ -13,9 +13,11 @@ class ProgressBar:
       @@next_id = @@next_id + 1
     "progress-" + @@next_id.to_str()
 
-  def init(@total: null, @desc: "", @throttle: 0.2, @id: null):
+  def init(@total: null, @desc: "", @throttle: 0.2, @id: null, @show_eta: false):
     if @total != null and (not (Int === @total) or @total < 0):
       raise ArgumentError("progress total must be a nonnegative Int or null")
+    if not (Bool === @show_eta):
+      raise TypeError("progress show_eta must be Bool")
 
     if not (Int === @throttle or Float === @throttle):
       raise TypeError("progress throttle must be a nonnegative finite number")
@@ -49,6 +51,24 @@ class ProgressBar:
 
   def ended?():
     @ended
+
+  def show_eta():
+    @show_eta
+
+  # Seconds remaining at the average rate since construction. No estimate is
+  # available before the first increment, for unknown totals, or after an
+  # early stop. Completion stays zero rather than drifting with wall time.
+  def eta():
+    if @total == null or @total <= 0:
+      return null
+    if @current >= @total:
+      return 0.0
+    if @ended or @current == 0:
+      return null
+    elapsed = (Time.monotonic.total_nanoseconds - @started_ns).to_float() / 1000000000.0
+    if elapsed <= 0.0:
+      return null
+    elapsed * (@total - @current).to_float() / @current.to_float()
 
   def inc!(amount = 1):
     if @ended:
@@ -105,10 +125,16 @@ class ProgressBar:
       percent = 0
       if @total > 0:
         percent = Math.floor((@current.to_float() * 100.0) / @total.to_float()).to_int()
-      prefix + @current.to_str() + "/" + @total.to_str() + " [" + percent.to_str() + "%]"
+      line = prefix + @current.to_str() + "/" + @total.to_str() + " [" + percent.to_str() + "%]"
+      remaining = null
+      if @show_eta:
+        remaining = eta()
+      if @show_eta and remaining != null:
+        line = line + " · ETA " + Math.ceil(remaining).to_str() + " s"
+      line
 
 class ProgressEnumerable:
-  def init(@source, @total: null, @desc: "", @throttle: 0.2, @id: null):
+  def init(@source, @total: null, @desc: "", @throttle: 0.2, @id: null, @show_eta: false):
     null
 
   def each(&block):
@@ -117,7 +143,7 @@ class ProgressEnumerable:
       total = @source.count()
 
     bar = ProgressBar(total: total, desc: @desc,
-                      throttle: @throttle, id: @id)
+                      throttle: @throttle, id: @id, show_eta: @show_eta)
     try:
       @source.each |item|:
         value = block(item)
@@ -135,6 +161,6 @@ class ProgressEnumerable:
   def desc():
     @desc
 
-def with_progress(source, total: null, desc: "", throttle: 0.2, id: null):
+def with_progress(source, total: null, desc: "", throttle: 0.2, id: null, show_eta: false):
   ProgressEnumerable(source, total: total, desc: desc,
-                     throttle: throttle, id: id)
+                     throttle: throttle, id: id, show_eta: show_eta)

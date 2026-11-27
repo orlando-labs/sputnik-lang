@@ -45,6 +45,7 @@ public:
   cell_stream(std::string stream_name);
 
   RuntimeTextWriteResult write_str(const std::string &text);
+  // Publish the text and its newline together under the writer's lock.
   RuntimeTextWriteResult write_line(const std::string &text = {});
   RuntimeTextWriteResult flush();
   RuntimeTextWriteResult close();

@@ -192,6 +192,14 @@ void test_effect_rows_and_call_validation() {
 }
 
 void test_conditional_assignment_types() {
+  expect(check_source("def defaulted(x as Int?) -> Int:\n  x ?? 1\n").ok(),
+         "coalescing removes Null from an optional input");
+  expect(check_source("def defaulted(x as Bool?) -> Bool:\n  x ?? false\n").ok(),
+         "coalescing preserves Bool");
+  expect(check_source("def defaulted() -> Bool:\n  false ?? 42\n").ok(),
+         "unreachable coalescing fallback does not widen a non-null result");
+  expect(!check_source("def defaulted(x as Bool?) -> Int:\n  x ?? 1\n").ok(),
+         "coalescing retains False in the result type");
   expect(check_source("def defaulted() -> Int:\n"
                       "  x = null\n"
                       "  x ?= 1\n"

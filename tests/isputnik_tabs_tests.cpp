@@ -532,10 +532,10 @@ void test_create_sheet_and_module_preserve_runtime_and_dirty_buffers() {
       "package main\ndef value():\n  8\nexport value\n";
   tabs.tabs()[old_module_index]->session.document_dirty = true;
   tabs.create_module("draft_module");
-  expect(tabs.tabs().size() == 5U && tabs.selected() == 4U &&
+  expect(tabs.tabs().size() == 5U && tabs.selected() == 3U &&
              tabs.active().module.has_value() &&
              tabs.active().module->id == "draft_module",
-         "new modules should be appended after all sheets and selected last");
+         "new modules should be selected at their alphabetic position after sheets");
   expect(tabs.active().module->path == "modules/draft_module.s" &&
              tabs.active().session.cells.size() == 1U &&
              tabs.active().session.cells[0].source == "package draft_module\n" &&
@@ -546,7 +546,7 @@ void test_create_sheet_and_module_preserve_runtime_and_dirty_buffers() {
              read_text(temporary.path / "p/modules/draft_module.s") ==
                  "package draft_module\n",
          "new module source should be persisted as a regular file");
-  expect(tabs.modified(0U) && tabs.modified(old_module_index),
+  expect(tabs.modified(0U) && tabs.modified(find_module_tab(tabs, "main")),
          "creation must preserve dirty sheet and module buffers");
   expect(read_text(temporary.path / "p/lib/main.s") == old_module_source,
          "creating a module must not save a dirty existing module");
@@ -782,6 +782,58 @@ void test_module_rename_updates_filename_and_preserves_editor_state() {
          "the normal sheet Apply path should load the renamed auto-import");
 }
 
+void test_nested_modules_sort_rename_and_preserve_exports() {
+  TempDirectory temporary;
+  auto project = make_project(temporary.path / "nested");
+  ProjectTabs tabs(project);
+  auto *sheet = tabs.tabs()[find_sheet_tab(tabs, "main")].get();
+  tabs.create_module("zebra");
+  tabs.create_module("models.image.encoder");
+  auto *editor = &tabs.active();
+  expect(editor->module->path == "modules/models/image/encoder.s" &&
+             editor->session.cells[0].source == "package models.image.encoder\n",
+         "dotted module creation must create its directories and package identity");
+  editor->session.cells[0].source += "def nested_answer(): 42\ndef _helper(): 0\n";
+  tabs.save_active();
+  tabs.set_auto_import("models.image.encoder", true);
+  const auto cell = editor->session.cells[0].id;
+  tabs.rename_module("models.image.encoder", "alpha.deep.renamed");
+  expect(&tabs.active() == editor && editor->session.cells[0].id == cell &&
+             editor->session.cells[0].source.find("package alpha.deep.renamed\n") == 0 &&
+             editor->module->path == "modules/alpha/deep/renamed.s" &&
+             !std::filesystem::exists(project.directory / "modules/models/image/encoder.s"),
+         "moving namespaces must preserve the editor and rewrite the full package declaration");
+  expect(tabs.tabs()[find_sheet_tab(tabs, "main")].get() == sheet,
+         "module sorting must preserve live sheet objects");
+  const auto assert_order = [](const ProjectTabs &state) {
+    std::vector<std::string> ids;
+    for (const auto &tab : state.tabs()) if (tab->module) ids.push_back(tab->module->id);
+    expect(ids == std::vector<std::string>{"alpha.deep.renamed", "main", "zebra"},
+           "modules must be alphabetic after creation, rename and reopen");
+  };
+  assert_order(tabs);
+  ProjectTabs reopened(sputnik::notebook::load_project(project.directory));
+  assert_order(reopened);
+  sheet->session.cells[0].source = "from alpha.deep.renamed import nested_answer\nnested_answer()\n";
+  select_tab(&tabs, find_sheet_tab(tabs, "main"));
+  expect(tabs.apply_active(true) && sheet->session.cells[0].ok && sheet->session.cells[0].result == "42",
+         "nested explicit imports and ambient autoexports must run after a move");
+  tabs.rename_module("alpha.deep.renamed", "flat");
+  expect(editor->module->path == "modules/flat.s" &&
+             editor->session.cells[0].source.find("package flat\n") == 0,
+         "moving back to the root must remove the old namespace directories from the mapping");
+  for (const auto &id : {".bad", "bad.", "bad..name", "bad.1name", "bad/../name"})
+    expect_throws([&] { tabs.create_module(id); }, "invalid namespaces must not reach filesystem operations");
+  const auto outside = temporary.path / "outside";
+  std::filesystem::create_directory(outside);
+  std::filesystem::create_directory_symlink(outside, project.directory / "modules/blocked");
+  expect_throws([&] { tabs.rename_module("flat", "blocked.encoder"); },
+                "namespace moves must reject symlinked directories");
+  expect(editor->module->id == "flat" && std::filesystem::is_empty(outside) &&
+             std::filesystem::is_regular_file(project.directory / "modules/flat.s"),
+         "rejected directory moves must retain their source and leave the symlink target untouched");
+}
+
 } // namespace
 
 int main() {
@@ -795,5 +847,6 @@ int main() {
   test_structure_commands_reject_invalid_collisions_and_external_changes();
   test_auto_import_commands_are_ordered_and_apply_is_explicit();
   test_module_rename_updates_filename_and_preserves_editor_state();
+  test_nested_modules_sort_rename_and_preserve_exports();
   std::cout << "isputnik tabs tests ok\n";
 }

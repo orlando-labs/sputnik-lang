@@ -877,12 +877,16 @@ private:
                                  : infer_expr(*right_expr, narrowed);
       return union_type({falsy_part(left), right});
     }
-    if (op == "or") {
+    if (op == "or" || op == "??") {
       TypeEnv narrowed = env;
       const TypeTerm right = right_expr == nullptr
                                  ? named_type("Any")
                                  : infer_expr(*right_expr, narrowed);
-      return union_type({truthy_part(left), right});
+      if (op == "??" && !compatible(named_type("Null"), left)) {
+        return left;
+      }
+      return union_type({op == "??" ? non_null_part(left) : truthy_part(left),
+                         right});
     }
     if (op == ".." || op == "...") {
       if (right_expr != nullptr) {

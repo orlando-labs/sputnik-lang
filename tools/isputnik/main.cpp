@@ -1855,7 +1855,7 @@ int check_project_module(const sputnik::notebook::LoadedProject &project,
                          const sputnik::notebook::LoadedProjectModule &module) {
   (void)project;
   const CompileResult compiled =
-      compile_source_text(module.source, module.path, module.id);
+      compile_source_text(module.source, module.path, module.id, true);
   if (!compiled.ok) {
     std::cerr << compiled.error << "\n";
     return 1;

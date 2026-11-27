@@ -45,6 +45,9 @@ public:
   // Creation selects a new stable tab; existing Sessions are never replaced.
   void create_sheet(const std::string &id, const std::string &title = {});
   void rename_sheet(const std::string &id, const std::string &title);
+  // Move to the target's current position without saving source buffers.
+  void move_sheet(const std::string &id, const std::string &target);
+  void move_board(const std::string &id, const std::string &target);
   void delete_sheet(const std::string &id, const std::string &blank_id);
   void save_sheet_imports(const std::string &id, const std::string &json);
   using SheetRun = std::function<bool(ProjectTab &, const std::string &, std::size_t,
@@ -74,6 +77,10 @@ public:
   void save_board(const sputnik::notebook::ProjectBoard &board);
   void set_retain_cell_results(bool enabled);
   void set_resource_policy(const std::string &json);
+  // Portable editor metadata is staged with source and published on Save.
+  void set_bookmarks(const std::string &json);
+  void save_bookmarks();
+  const std::string *bookmarks() const noexcept;
   bool restore_inputs(const std::map<std::string, std::string> &values);
   void edit_component_data(const sputnik::notebook::ProjectComponentDataEdit &);
   void edit_audio(const sputnik::notebook::ProjectAudioEdit &edit);
@@ -83,6 +90,7 @@ public:
   void remove_dependency(const std::string &path);
 
 private:
+  void sort_module_tabs() noexcept;
   bool apply_tab(ProjectTab &, bool force_all, bool show_running, const EvaluationProgress &);
   void assign_inputs(ProjectTab &);
   void propagate_exports(const SheetRun &,
@@ -93,6 +101,7 @@ private:
   void attach_new_tab(ProjectTab *tab);
   std::unique_ptr<ProjectTab> make_sheet_tab(const sputnik::notebook::ProjectSheet &sheet);
   sputnik::notebook::LoadedProject project_;
+  std::optional<std::string> bookmarks_;
   SessionActivityChannel activity_;
   std::vector<std::unique_ptr<ProjectTab>> tabs_;
   std::size_t selected_ = 0;

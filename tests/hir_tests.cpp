@@ -726,7 +726,8 @@ void test_w13_operator_lowering() {
                                                "  a or b\n"
                                                "  1..10\n"
                                                "  1...10\n"
-                                               "  1..10:2\n");
+                                               "  1..10:2\n"
+                                               "  a ?? b\n");
   const sputnik::hir::Procedure *ops = procedure_by_name(program, "ops");
   expect(ops != nullptr, "ops procedure exists");
 
@@ -753,6 +754,11 @@ void test_w13_operator_lowering() {
   expect(or_expr != nullptr && or_expr->kind == "HLogical",
          "or lowers to HLogical");
   expect(string_field(*or_expr, "op") == "or", "or op preserved");
+  const auto *coalesce_stmt = list_item(*ops->body, "items", 6);
+  const auto *coalesce = node_field(*coalesce_stmt, "expr");
+  expect(coalesce != nullptr && coalesce->kind == "HLogical" &&
+             string_field(*coalesce, "op") == "??",
+         "coalescing lowers to a lazy primitive rather than a method send");
 
   const sputnik::ast::Expr *range_stmt = list_item(*ops->body, "items", 3);
   const sputnik::ast::Expr *range_expr =

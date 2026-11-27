@@ -1,11 +1,9 @@
 {
   "name": "progressbar",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "root": "progressbar",
   "sources": [
     "src/*.s"
   ],
-  "requires": {
-    "sputnik": ">=1.0.0 <2.0.0"
-  }
+  "requires": { "sputnik": ">=1.0.0 <2.0.0" }
 }

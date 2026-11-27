@@ -143,11 +143,7 @@ RuntimeTextWriteResult RuntimeTextWriter::write_str(const std::string &text) {
 }
 
 RuntimeTextWriteResult RuntimeTextWriter::write_line(const std::string &text) {
-  RuntimeTextWriteResult result = write_str(text);
-  if (!result.ok) {
-    return result;
-  }
-  return write_str("\n");
+  return write_str(text + '\n');
 }
 
 RuntimeTextWriteResult RuntimeTextWriter::flush() {

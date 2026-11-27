@@ -3641,7 +3641,7 @@ std::unique_ptr<ast::Expr> Parser::parse_expression(int min_precedence,
         info.assoc == Assoc::Left ? info.precedence + 1 : info.precedence;
     int right_min = next_min;
     if (header_mode && op_token.kind == lexer::TokenKind::Equal) {
-      right_min = 4;
+      right_min = 5;
     }
     bool open_ended_range = false;
     std::unique_ptr<ast::Expr> right;
@@ -4017,7 +4017,7 @@ std::unique_ptr<ast::Expr> Parser::parse_prefix(StopMode stop_mode) {
   }
   if (token.kind == lexer::TokenKind::Plus ||
       token.kind == lexer::TokenKind::Minus) {
-    std::unique_ptr<ast::Expr> operand = parse_expression(10, stop_mode);
+    std::unique_ptr<ast::Expr> operand = parse_expression(11, stop_mode);
     auto expr =
         ast::make_expr("AstUnary", ast::join_spans(token.span, operand->span));
     expr->string_field("op", token.lexeme);
@@ -4029,7 +4029,7 @@ std::unique_ptr<ast::Expr> Parser::parse_prefix(StopMode stop_mode) {
     // the way conditions are read: `not Int === value` means
     // `not (Int === value)`, while `not ready and enabled` keeps `and`
     // outside the negation.
-    std::unique_ptr<ast::Expr> operand = parse_expression(4, stop_mode);
+    std::unique_ptr<ast::Expr> operand = parse_expression(5, stop_mode);
     auto expr =
         ast::make_expr("AstUnary", ast::join_spans(token.span, operand->span));
     expr->string_field("op", token.lexeme);
@@ -5466,7 +5466,8 @@ bool Parser::starts_indented_boolean_continuation(
   }
   const lexer::TokenKind next = peek(2).kind;
   if (next != lexer::TokenKind::KeywordAnd &&
-      next != lexer::TokenKind::KeywordOr) {
+      next != lexer::TokenKind::KeywordOr &&
+      next != lexer::TokenKind::QuestionQuestion) {
     return false;
   }
   InfixInfo info{};
@@ -5480,7 +5481,8 @@ bool Parser::starts_same_indent_boolean_continuation(
   }
   const lexer::TokenKind next = peek().kind;
   if (next != lexer::TokenKind::KeywordAnd &&
-      next != lexer::TokenKind::KeywordOr) {
+      next != lexer::TokenKind::KeywordOr &&
+      next != lexer::TokenKind::QuestionQuestion) {
     return false;
   }
   InfixInfo info{};
@@ -5722,83 +5724,86 @@ bool Parser::infix_info(lexer::TokenKind kind, InfixInfo *info) const {
   case lexer::TokenKind::Equal:
     *info = InfixInfo{1, Assoc::Right, "="};
     return true;
+  case lexer::TokenKind::QuestionQuestion:
+    *info = InfixInfo{2, Assoc::Right, "??"};
+    return true;
   case lexer::TokenKind::KeywordOr:
-    *info = InfixInfo{2, Assoc::Left, "or"};
+    *info = InfixInfo{3, Assoc::Left, "or"};
     return true;
   case lexer::TokenKind::KeywordAnd:
-    *info = InfixInfo{3, Assoc::Left, "and"};
+    *info = InfixInfo{4, Assoc::Left, "and"};
     return true;
   case lexer::TokenKind::EqualEqual:
-    *info = InfixInfo{4, Assoc::Left, "=="};
+    *info = InfixInfo{5, Assoc::Left, "=="};
     return true;
   case lexer::TokenKind::TildeEqual:
-    *info = InfixInfo{4, Assoc::Left, "~="};
+    *info = InfixInfo{5, Assoc::Left, "~="};
     return true;
   case lexer::TokenKind::EqualEqualEqual:
-    *info = InfixInfo{4, Assoc::Left, "==="};
+    *info = InfixInfo{5, Assoc::Left, "==="};
     return true;
   case lexer::TokenKind::BangEqual:
-    *info = InfixInfo{4, Assoc::Left, "!="};
+    *info = InfixInfo{5, Assoc::Left, "!="};
     return true;
   case lexer::TokenKind::Less:
-    *info = InfixInfo{4, Assoc::Left, "<"};
+    *info = InfixInfo{5, Assoc::Left, "<"};
     return true;
   case lexer::TokenKind::LessEqual:
-    *info = InfixInfo{4, Assoc::Left, "<="};
+    *info = InfixInfo{5, Assoc::Left, "<="};
     return true;
   case lexer::TokenKind::Greater:
-    *info = InfixInfo{4, Assoc::Left, ">"};
+    *info = InfixInfo{5, Assoc::Left, ">"};
     return true;
   case lexer::TokenKind::GreaterEqual:
-    *info = InfixInfo{4, Assoc::Left, ">="};
+    *info = InfixInfo{5, Assoc::Left, ">="};
     return true;
   case lexer::TokenKind::LessEqualGreater:
-    *info = InfixInfo{4, Assoc::Left, "<=>"};
+    *info = InfixInfo{5, Assoc::Left, "<=>"};
     return true;
   case lexer::TokenKind::KeywordIn:
-    *info = InfixInfo{4, Assoc::Left, "in"};
+    *info = InfixInfo{5, Assoc::Left, "in"};
     return true;
   case lexer::TokenKind::DotDot:
-    *info = InfixInfo{5, Assoc::Left, ".."};
+    *info = InfixInfo{6, Assoc::Left, ".."};
     return true;
   case lexer::TokenKind::DotDotDot:
-    *info = InfixInfo{5, Assoc::Left, "..."};
+    *info = InfixInfo{6, Assoc::Left, "..."};
     return true;
   case lexer::TokenKind::Pipe:
-    *info = InfixInfo{5, Assoc::Left, "|"};
+    *info = InfixInfo{6, Assoc::Left, "|"};
     return true;
   case lexer::TokenKind::Caret:
-    *info = InfixInfo{6, Assoc::Left, "^"};
+    *info = InfixInfo{7, Assoc::Left, "^"};
     return true;
   case lexer::TokenKind::Ampersand:
-    *info = InfixInfo{7, Assoc::Left, "&"};
+    *info = InfixInfo{8, Assoc::Left, "&"};
     return true;
   case lexer::TokenKind::Plus:
-    *info = InfixInfo{8, Assoc::Left, "+"};
+    *info = InfixInfo{9, Assoc::Left, "+"};
     return true;
   case lexer::TokenKind::Minus:
-    *info = InfixInfo{8, Assoc::Left, "-"};
+    *info = InfixInfo{9, Assoc::Left, "-"};
     return true;
   case lexer::TokenKind::LessLess:
-    *info = InfixInfo{8, Assoc::Left, "<<"};
+    *info = InfixInfo{9, Assoc::Left, "<<"};
     return true;
   case lexer::TokenKind::GreaterGreater:
-    *info = InfixInfo{8, Assoc::Left, ">>"};
+    *info = InfixInfo{9, Assoc::Left, ">>"};
     return true;
   case lexer::TokenKind::Star:
-    *info = InfixInfo{9, Assoc::Left, "*"};
+    *info = InfixInfo{10, Assoc::Left, "*"};
     return true;
   case lexer::TokenKind::Slash:
-    *info = InfixInfo{9, Assoc::Left, "/"};
+    *info = InfixInfo{10, Assoc::Left, "/"};
     return true;
   case lexer::TokenKind::SlashSlash:
-    *info = InfixInfo{9, Assoc::Left, "//"};
+    *info = InfixInfo{10, Assoc::Left, "//"};
     return true;
   case lexer::TokenKind::Percent:
-    *info = InfixInfo{9, Assoc::Left, "%"};
+    *info = InfixInfo{10, Assoc::Left, "%"};
     return true;
   case lexer::TokenKind::StarStar:
-    *info = InfixInfo{10, Assoc::Right, "**"};
+    *info = InfixInfo{11, Assoc::Right, "**"};
     return true;
   default:
     return false;

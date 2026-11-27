@@ -336,6 +336,24 @@ ProjectDocument module_manifest_snapshot(const LoadedProject &project) {
 
 } // namespace
 
+std::string project_module_source_name(std::string id) {
+  std::replace(id.begin(), id.end(), '.', '/');
+  return id;
+}
+
+std::string renamed_project_module_path(const LoadedProjectModule &module,
+                                        const std::string &id) {
+  const auto extension = std::filesystem::path(module.path).extension().string();
+  const auto suffix = project_module_source_name(module.id) + extension;
+  auto root = std::filesystem::path(module.path).parent_path();
+  if (module.path == suffix) root.clear();
+  else if (module.path.size() > suffix.size() &&
+           module.path.compare(module.path.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+           module.path[module.path.size() - suffix.size() - 1] == '/')
+    root = module.path.substr(0, module.path.size() - suffix.size());
+  return (root / (project_module_source_name(id) + extension)).generic_string();
+}
+
 std::shared_ptr<const runtime::NotebookImageInputs> load_project_image_inputs(
     const ProjectDocument &document, const std::filesystem::path &directory, const std::string &sheet) {
   auto result = std::make_shared<runtime::NotebookImageInputs>();
@@ -570,9 +588,9 @@ LoadedProjectModule create_project_module(LoadedProject *project,
   // IDs; this additional check prevents publishing an arbitrary project
   // member through the create API.
   if (entry.path.rfind("modules/", 0) != 0 ||
-      (entry.path.substr(entry.path.rfind('/') + 1) != entry.id + ".s" &&
-       entry.path.substr(entry.path.rfind('/') + 1) != entry.id + ".spu" &&
-       entry.path.substr(entry.path.rfind('/') + 1) != entry.id + ".sputnik")) {
+      (entry.path.substr(entry.path.rfind('/') + 1) != entry.id.substr(entry.id.rfind('.') + 1) + ".s" &&
+       entry.path.substr(entry.path.rfind('/') + 1) != entry.id.substr(entry.id.rfind('.') + 1) + ".spu" &&
+       entry.path.substr(entry.path.rfind('/') + 1) != entry.id.substr(entry.id.rfind('.') + 1) + ".sputnik")) {
     throw std::runtime_error(
         "notebook project: new module path must be modules/<id> with .s, .spu or .sputnik extension");
   }
@@ -670,8 +688,7 @@ void rename_project_module(LoadedProject *project, LoadedProjectModule *module,
       [&](const auto &entry) { return entry.id == module->id && entry.path == module->path; });
   if (found == document.modules.end())
     throw std::runtime_error("notebook project: module mapping changed; reopen before renaming");
-  const auto destination = std::filesystem::path(module->path).parent_path() /
-      (id + std::filesystem::path(module->path).extension().string());
+  const auto destination = std::filesystem::path(renamed_project_module_path(*module, id));
   if (id == module->id && destination.generic_string() == module->path)
     return;
   found->id = id;
@@ -705,11 +722,12 @@ void rename_project_module(LoadedProject *project, LoadedProjectModule *module,
       read_member(root.get(), module->path, kMaxModuleBytes) != module->baseline)
     throw std::runtime_error("notebook project: module or manifest changed externally; reopen before renaming");
   auto parent = open_member_parent(root.get(), module->path);
+  auto target = open_or_create_member_parent(root.get(), published.path);
   const auto leaf = destination.filename().string();
   const auto old_path = module->path;
   const auto old_baseline = module->baseline;
-  require_new_member_target(parent.directory.get(), leaf, published.path);
-  StagedMember staged_source(parent.directory.get(), leaf, source,
+  require_new_member_target(target.directory.get(), leaf, published.path);
+  StagedMember staged_source(target.directory.get(), leaf, source,
                              member_mode(root.get(), module->path));
   StagedMember staged_manifest(root.get(), kDocumentName, baseline);
   if (read_document(root.get()) != project->baseline ||
@@ -717,7 +735,7 @@ void rename_project_module(LoadedProject *project, LoadedProjectModule *module,
     throw std::runtime_error("notebook project: module or manifest changed during rename; reopen before renaming");
   staged_source.create();
   try {
-    sync_directory(parent.directory.get());
+    sync_directory(target.directory.get());
     if (read_document(root.get()) != project->baseline ||
         read_member(root.get(), module->path, kMaxModuleBytes) != module->baseline)
       throw std::runtime_error("notebook project: module or manifest changed before rename commit");

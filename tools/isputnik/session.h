@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -86,6 +87,9 @@ struct Cell {
   // covers a current diagnostic; it does not imply the source was installed.
   // Backend/source equality controls the runtime-event barrier separately.
   bool dirty = true;
+  // Config acceptance invalidates even Watch consumers until their explicit
+  // Run (or Run All). Keep their last result and authored Watch mode intact.
+  bool config_requires_run = false;
   bool running = false;
   bool ok = false;
   std::string result = "not evaluated";
@@ -242,6 +246,7 @@ public:
   std::function<void(const sputnik::bytecode::BcModule &)> prepare_runtime;
   std::string status = "isputnik ready";
   std::string project_sheet_id;
+  std::set<std::string> config_input_keys;
   std::string project_label;
   // Display-only tab strip, refreshed by the terminal owner before drawing.
   std::string tab_bar;

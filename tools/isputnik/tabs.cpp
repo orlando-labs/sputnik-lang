@@ -125,11 +125,10 @@ ProjectTabs::ProjectTabs(sputnik::notebook::LoadedProject project,
                 project_.document.modules.size());
   for (const auto &sheet : project_.document.sheets) {
     auto tab = std::make_unique<ProjectTab>();
-    load_project_into_session(&tab->session, project_, sheet.id);
+    load_project_into_session(&tab->session, project_, sheet.id, &environment_sources_);
     assign_inputs(*tab);
     // Every sheet starts from the same immutable source snapshot. Loading a
     // sheet is intentionally source-only; it does not build or run a VM.
-    tab->session.bundled_modules = environment_sources_;
     tab->session.set_activity_wakeup(activity_.notifier());
     tab->activity = tab->session.activity_waiter();
     tabs_.push_back(std::move(tab));
@@ -1113,6 +1112,7 @@ const sputnik::notebook::ProjectSheet *ProjectTabs::sheet_for(const ProjectTab &
 }
 
 void ProjectTabs::assign_inputs(ProjectTab &tab) {
+  tab.session.config_input_keys = sputnik::notebook::project_config_input_keys(project_.document);
   if (tab.imported_values.empty()) {
     tab.session.project_inputs = inputs_;
     return;
@@ -1212,6 +1212,12 @@ bool ProjectTabs::run_linked(ProjectTab &tab, const std::string &action,
             [&](const auto &cell) { return cell.id == link.cell; });
         if (source == upstream.end() || !source->watch ||
             (source->ok && !source->dirty && source->exports.count(link.export_name))) break;
+        if (source->config_requires_run) {
+          target.session.status = "config dependency is stale; Run source cell " +
+              std::to_string(source->id) + " in sheet " + link.sheet + " first";
+          preparing.erase(root);
+          return false;
+        }
         if (!preparing.count(source->id) &&
             !evaluate(*provider, "run", static_cast<std::size_t>(source - upstream.begin()))) {
           preparing.erase(root);

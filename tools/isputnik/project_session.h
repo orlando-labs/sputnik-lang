@@ -10,7 +10,10 @@ std::vector<BundledModuleSource> load_project_bundled_sources(
     const sputnik::notebook::LoadedProject &project, bool defer_dependency_errors = false);
 void load_project_into_session(Session *session,
                                const sputnik::notebook::LoadedProject &project,
-                               const std::string &sheet_id = {});
+                               const std::string &sheet_id = {},
+                               const std::vector<BundledModuleSource> *bundled_sources = nullptr);
+// A multi-tab constructor may supply its already-loaded module snapshot above.
+// Standalone loads keep reading checked project members when none is supplied.
 sputnik::notebook::ProjectDocument
 project_document_from_session(const Session &session,
                               const sputnik::notebook::LoadedProject &project);

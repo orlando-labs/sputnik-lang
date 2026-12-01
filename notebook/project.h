@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -187,6 +188,9 @@ ProjectInput parse_project_input(const std::string &json);
 std::string serialize_project_input_value(const runtime::NotebookInputValue &value);
 void validate_project_input_value(const ProjectInput &input, const runtime::NotebookInputValue &value);
 void validate_project_control_values(const ProjectDocument &, const runtime::NotebookInputSnapshot &);
+// Config Editor bindings, including scoped cell inputs and nested forms.
+// Publishing any of these inputs requires an explicit Run of its consumers.
+std::set<std::string> project_config_input_keys(const ProjectDocument &);
 std::shared_ptr<const runtime::NotebookInputSnapshot> project_input_defaults(const ProjectDocument &document);
 ProjectBoard parse_project_board(const std::string &json);
 std::string serialize_project_board(const ProjectBoard &board);

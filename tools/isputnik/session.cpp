@@ -1176,6 +1176,11 @@ execute_automatic_plan(Session *session, SessionBackend *backend,
       session->cells[index].result = "preserved (read-only text)";
       continue;
     }
+    if (session->cells[index].config_requires_run) {
+      session->cells[index].dirty = true;
+      unavailable.insert(step.id);
+      continue;
+    }
     if (step.action == sputnik::notebook::EvaluationAction::KeepManualStale) {
       mark_blocked_cell(session, index, "manual cell is stale");
       unavailable.insert(step.id);
@@ -1429,6 +1434,11 @@ void evaluate_rebuilt_backend(
       session->cells[index].running = false;
       session->cells[index].ok = false;
       session->cells[index].result = "preserved (read-only text)";
+      continue;
+    }
+    if (session->cells[index].config_requires_run) {
+      session->cells[index].dirty = true;
+      unavailable.insert(step.id);
       continue;
     }
     if (step.action == sputnik::notebook::EvaluationAction::KeepManualStale) {
@@ -1705,9 +1715,15 @@ bool evaluate_console_cells(
   std::size_t end = force_all ? session->cells.size() - 1U : start;
   if (!force_all) {
     while (end + 1U < session->cells.size() &&
+           !session->cells[end + 1U].config_requires_run &&
            (session->cells[end + 1U].kind == "text" ||
             session->cells[end + 1U].watch))
       ++end;
+  }
+  for (std::size_t i = 0; i <= end; ++i) if (session->cells[i].config_requires_run) {
+    session->status = "config dependency is stale; Run cell " +
+        std::to_string(session->cells[i].id) + " first, or use Run All";
+    return false;
   }
   std::vector<Cell> generated = session->cells;
   std::map<std::size_t, std::string> result_names;
@@ -2525,6 +2541,8 @@ void evaluate_from_with_progress(Session *session, std::size_t start,
   } recheck{session->activity_notifier()};
   start = std::min(start, session->cells.size() - 1U);
   for (Cell &cell : session->cells) {
+    // A Run authorizes only the selected cell; Run All authorizes the sheet.
+    if (force_all || cell.id == session->cells[start].id) cell.config_requires_run = false;
     if (cell.id == 0) {
       cell.id = sputnik::notebook::allocate_cell_id();
     }
@@ -2606,6 +2624,11 @@ void evaluate_from_with_progress(Session *session, std::size_t start,
         static_cast<std::size_t>(std::distance(session->cells.begin(), found));
     if (sputnik::runtime::runtime_run_cancel_requested()) {
       mark_blocked_cell(session, i, "execution cancelled before cell ran");
+      continue;
+    }
+    if (session->cells[i].config_requires_run) {
+      session->cells[i].dirty = true;
+      unavailable.insert(id);
       continue;
     }
     if (step.action == sputnik::notebook::EvaluationAction::KeepManualStale) {
@@ -2873,23 +2896,46 @@ void evaluate_from(Session *session, std::size_t start, bool force_all,
 void invalidate_project_input_changes(Session *session, const std::set<std::string> &keys) {
   if (!session || keys.empty()) return;
   if (session->evaluation_active) throw std::runtime_error("cannot change inputs during evaluation");
+  const bool config_changed = std::any_of(keys.begin(), keys.end(), [&](const auto &key) {
+    return session->config_input_keys.count(key);
+  });
+  auto invalidated = keys;
+  if (config_changed) {
+    // Import providers can become stale later in this same transaction. Their
+    // read sets live in other kernels, so conservatively defer import readers
+    // now, before export propagation can dispatch another automatic plan.
+    for (const auto &name : session->sheet_import_names)
+      invalidated.insert(sputnik::runtime::notebook_sheet_import_key(name));
+  }
   // The desktop host has presentation snapshots but no in-process kernel.
   // Its isolated worker owns the precise dependency read set. Conservatively
   // mark outputs stale here until that worker accepts the new input snapshot.
   if (!session->backend) {
-    for (auto &cell : session->cells) if (cell.kind == "code") cell.dirty = true;
+    for (auto &cell : session->cells) if (cell.kind == "code") {
+      cell.dirty = true;
+      cell.config_requires_run = cell.config_requires_run || config_changed;
+    }
     return;
   }
-  for (const auto &step : session->backend->kernel->plan_input_changes(keys)) {
+  for (const auto &step : session->backend->kernel->plan_input_changes(invalidated)) {
     const auto index = cell_index_for_id(session->cells, step.id);
-    if (index < session->cells.size()) session->cells[index].dirty = true;
+    if (index < session->cells.size()) {
+      session->cells[index].dirty = true;
+      session->cells[index].config_requires_run = session->cells[index].config_requires_run || config_changed;
+    }
   }
 }
 
 void apply_project_input_changes(Session *session, const std::set<std::string> &keys,
                                  const std::set<sputnik::notebook::CellId> &deferred) {
-  if (!session || session->module_editor || keys.empty() || !session->backend) return;
+  if (!session || session->module_editor || keys.empty()) return;
   if (session->evaluation_active) throw std::runtime_error("cannot change inputs during evaluation");
+  if (std::any_of(keys.begin(), keys.end(), [&](const auto &key) { return session->config_input_keys.count(key); })) {
+    invalidate_project_input_changes(session, keys);
+    session->status = "config updated; dependent cells stale; Run required";
+    return;
+  }
+  if (!session->backend) return;
   SessionExecutionScope execution_scope(session);
   const auto plan = session->backend->kernel->plan_input_changes(keys, deferred);
   if (session->environment_stale || !session->execution_block_reason.empty() ||

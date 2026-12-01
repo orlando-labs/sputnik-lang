@@ -177,6 +177,12 @@ void test_constructs_all_tabs_without_execution_and_keeps_selection_identity() {
              tabs.tabs()[1]->session.backend == nullptr &&
              tabs.tabs()[2]->session.backend == nullptr,
          "constructing tabs must not create a runtime backend");
+  expect(same_bundled_sources_for_test(tabs.tabs()[0]->session.bundled_modules,
+                                      tabs.tabs()[1]->session.bundled_modules) &&
+             tabs.tabs()[0]->session.bundled_modules.size() == 1U &&
+             tabs.tabs()[0]->session.bundled_modules[0].source == read_text(project.directory / "lib/main.s") &&
+             tabs.tabs()[0]->session.bundled_modules[0].auto_import,
+         "all sheets receive the same complete immutable module snapshot without reloading it");
   expect(tabs.tab_bar() ==
              "tabs 1/3 [sheet:main] sheet:other module:main | env:1",
          "initial tab strip should expose stable labels and generation");

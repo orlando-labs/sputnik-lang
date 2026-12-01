@@ -1912,6 +1912,36 @@ static void validate_range_slider(const std::string &json, const runtime::Notebo
   }
 }
 
+std::set<std::string> project_config_input_keys(const ProjectDocument &document) {
+  std::set<std::string> result;
+  auto control = [&](const std::string &id, const JsonValue &value, CellId owner) {
+    const auto style = find_member(value, "style");
+    if (style && require_string(*style, "control.style") == "json")
+      result.insert(owner ? runtime::notebook_cell_input_key(owner, id) : id);
+  };
+  std::function<void(const std::vector<ProjectComponent> &, CellId)> visit = [&](const auto &components, CellId owner) {
+    for (const auto &component : components) {
+      if (component.panels) for (const auto &panel : *component.panels) visit(panel.components, owner);
+      if (component.kind == "input") {
+        if (const auto found = component.extra.find("control"); found != component.extra.end())
+          control(component.input, JsonParser(found->second).parse(), owner);
+      }
+      if (component.kind == "parameter_form") if (const auto found = component.extra.find("fields"); found != component.extra.end()) {
+        const auto fields = JsonParser(found->second).parse();
+        for (const auto &field : require_array(fields, "form.fields")) if (const auto settings = find_member(field, "control"))
+          control(require_string(require_member(field, "input", "field"), "field.input"), *settings, owner);
+      }
+    }
+  };
+  for (const auto &board : document.boards) visit(board.components, 0);
+  for (const auto &sheet : document.sheets) for (const auto &cell : sheet.cells)
+    if (const auto found = cell.extra.find("cell_ui"); cell.kind == "code" && found != cell.extra.end()) {
+      const auto ui = parse_project_cell_ui(found->second);
+      visit(ui.pre, cell.id); visit(ui.post, cell.id);
+    }
+  return result;
+}
+
 void validate_project_control_values(const ProjectDocument &document, const runtime::NotebookInputSnapshot &values) {
   auto text = [](const ProjectComponent &c, const char *key, const std::string &fallback = std::string{}) {
     const auto found = c.extra.find(key); if (found == c.extra.end()) return fallback;
@@ -3012,6 +3042,15 @@ void validate_project_document(const ProjectDocument &document) {
               throw std::runtime_error("live chart stroke must be #rrggbb");
           }
           for (const std::string axis : {"x", "y"}) {
+            if (const auto value = c.extra.find(axis + "_step"); value != c.extra.end()) {
+              const auto parsed = parse_project_input_value(value->second);
+              double step;
+              if (const auto integer = std::get_if<std::int64_t>(&parsed)) step = *integer;
+              else if (const auto real = std::get_if<double>(&parsed)) step = *real;
+              else throw std::runtime_error("live chart tick step must be numeric");
+              if (!std::isfinite(step) || step < 1e-150 || step >= 1e100)
+                throw std::runtime_error("live chart tick step must be positive, from 1e-150 to below 1e100");
+            }
             std::optional<double> minimum, maximum;
             for (const auto &key : {axis + "_min", axis + "_max"}) {
               const auto value = c.extra.find(key);

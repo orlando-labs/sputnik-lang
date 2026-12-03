@@ -101,9 +101,9 @@ if [[ "$target" == macos-arm64 ]]; then
   for file in "${outputs[@]}"; do codesign --force --sign - "$file"; codesign --verify --strict "$file"; done
 else
   cp -L /opt/pcre2/lib/libpcre2-8.so.0 "$stage/libexec/lib/libpcre2-8.so.0"
-  if [[ -f /opt/pcre2/share/doc/pcre2/LICENSE ]]; then
-    cp /opt/pcre2/share/doc/pcre2/LICENSE "$stage/licenses/PCRE2.txt"
-  fi
+  for notice in /opt/pcre2/share/doc/pcre2/LICENSE /opt/pcre2/share/doc/pcre2/LICENCE.md; do
+    if [[ -f "$notice" ]]; then cp "$notice" "$stage/licenses/PCRE2.txt"; break; fi
+  done
 fi
 cat > "$stage/README.md" <<EOF
 # Sputnik $version

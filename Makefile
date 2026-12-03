@@ -1033,6 +1033,17 @@ test-text-output: $(BUILD_DIR)/sputnik
 test: test-text-output
 
 .PHONY: test-native-call-buffers
+test: test-native-str-table
+.PHONY: test-native-str-table
+test-native-str-table: $(BUILD_DIR)/sputnik
+	mkdir -p $(BUILD_DIR)/native_str_table
+	$(BUILD_DIR)/sputnik run tests/fixtures/native_str_table/sputnik.build.json --grant ffi > $(BUILD_DIR)/native_str_table/vm.out
+	grep -q '^PASS string table ABI' $(BUILD_DIR)/native_str_table/vm.out
+	$(BUILD_DIR)/sputnik build tests/fixtures/native_str_table/sputnik.build.json --target native --require-full-native --out-dir $(BUILD_DIR)/native_str_table/native > $(BUILD_DIR)/native_str_table/build.json
+	grep -q '"native_graph_vm_independent": true' $(BUILD_DIR)/native_str_table/build.json
+	$(BUILD_DIR)/native_str_table/native/test.str_table > $(BUILD_DIR)/native_str_table/native.out
+	grep -q '^PASS string table ABI' $(BUILD_DIR)/native_str_table/native.out
+
 test-native-call-buffers: $(BUILD_DIR)/sputnik
 	mkdir -p $(BUILD_DIR)/native_call_buffers
 	$(BUILD_DIR)/sputnik run tests/fixtures/native_call_buffers/sputnik.build.json --grant ffi > $(BUILD_DIR)/native_call_buffers/vm.out
@@ -1194,3 +1205,10 @@ test: test-string-template-loops
 test-external-templates: $(BUILD_DIR)/sputnik
 	python3 tests/external_templates_test.py $(BUILD_DIR)/sputnik
 test: test-external-templates
+
+.PHONY: test-notebook-resource-root
+test-notebook-resource-root: $(BUILD_DIR)/sputnik $(BUILD_DIR)/isputnik_project_tests
+	$(BUILD_DIR)/isputnik_project_tests
+	$(BUILD_DIR)/sputnik run tests/fixtures/notebook_resource_root/sputnik.build.json
+	$(BUILD_DIR)/sputnik build tests/fixtures/notebook_resource_root/sputnik.build.json --target native --require-full-native --out-dir $(BUILD_DIR)/notebook-resource-root
+	$(BUILD_DIR)/notebook-resource-root/notebook_resource_root

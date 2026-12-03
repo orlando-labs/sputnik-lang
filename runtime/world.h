@@ -332,6 +332,8 @@ struct RuntimeNotebookCellContext {
   // from a prior execution is rejected when it carries an old generation.
   std::uint64_t live_generation = 0;
   std::shared_ptr<const NotebookInputSnapshot> project_inputs;
+  // Host-selected book location; independent of the worker's scratch directory.
+  std::string project_directory;
   std::shared_ptr<const NotebookImageInputs> project_images;
   std::shared_ptr<const NotebookAudioInputs> project_audio_inputs;
   std::shared_ptr<const std::vector<NotebookAudioComponent>> project_audio;

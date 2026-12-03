@@ -5,6 +5,21 @@
 static const char counter_tag[] = "buffers.Counter.long.native.tag";
 static int64_t counter_reclaims;
 
+SputnikStatus call_buffers_existing(SputnikCtx *cx, const SputnikValue *args, size_t argc, SputnikValue *out) {
+  if (argc != 1) return sputnik_fault(cx, "ArgumentError", "expected one argument");
+  if (sputnik_is_handle(cx, args[0])) {
+    void *pointer;
+    if (!sputnik_handle_ptr(cx, args[0], counter_tag, &pointer)) return SPUTNIK_ERR;
+    *out = args[0];
+  } else *out = sputnik_make_null(cx);
+  return SPUTNIK_OK;
+}
+const SputnikLeafDescriptor *call_buffers_existing_sputnik_leaf_v3(void) {
+  static const SputnikLeafDescriptor descriptor = {SPUTNIK_LEAF_ABI_VERSION_3, sizeof(SputnikLeafDescriptor),
+    SPUTNIK_LEAF_EXISTING_HANDLE, counter_tag, {NULL}};
+  return &descriptor;
+}
+
 SputnikStatus call_buffers_counter_new(SputnikCtx *cx, const SputnikValue *args,
                                      size_t argc, SputnikValue *out) {
   int64_t value;

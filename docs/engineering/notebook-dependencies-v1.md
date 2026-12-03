@@ -129,3 +129,14 @@ To explicitly copy the Sputnik source for a portable example, add `--bundle`.
 That switch is specific to this sample generator, not a general dependency
 vendoring/export command, and does not bundle the native renderer in the project.
 Existing example directories are never overwritten.
+
+## Book resource directory
+
+`notebook.resource_root` returns the absolute `resources` directory of the
+current `.sputnikbook` (it does not create it or grant filesystem access).
+The host passes the book directory into each cell execution, including calls
+into linked packages. This path is independent of the worker scratch/CWD and
+is recomputed when reopening a moved book. Outside a book it returns `null`,
+including VM-independent full native programs. Filesystem operations still
+require their normal capabilities. `torchaudio.datasets.resources()` uses this
+context to store portable, explicitly downloaded corpora in the book.

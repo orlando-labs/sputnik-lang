@@ -2,6 +2,7 @@
 #include "runtime/watch_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <limits>
 #include <mutex>
@@ -380,6 +381,7 @@ public:
   }
 
 private:
+  friend class RuntimeWatchCell;
   mutable std::recursive_mutex delivery_mutex_;
   mutable std::mutex mutex_;
   Value value_ = Value::null();
@@ -406,6 +408,28 @@ bool RuntimeWatchCell::try_read_unwatched(Value *out) const {
 
 bool RuntimeWatchCell::try_write_unwatched_integer(std::int64_t value) {
   return impl_->try_write_unwatched_integer(value);
+}
+
+bool RuntimeWatchCell::try_commit_integers(IntegerUpdate *updates, std::size_t count) {
+  if (count > 16) return false;
+  std::sort(updates, updates + count, [](const auto &a, const auto &b) {
+    return std::less<Impl *>{}(a.cell->impl_.get(), b.cell->impl_.get());
+  });
+  std::array<std::unique_lock<std::mutex>, 16> locks;
+  Impl *previous = nullptr;
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto &update = updates[i];
+    auto *cell = update.cell->impl_.get();
+    if (cell == previous) return false;
+    locks[i] = std::unique_lock<std::mutex>(cell->mutex_); previous = cell;
+    if (cell->watched_ || !cell->value_.is_integer() ||
+        cell->value_.as_integer() != update.before) return false;
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto &update = updates[i];
+    if (update.write) update.cell->impl_->value_ = Value::integer(update.after);
+  }
+  return true;
 }
 
 RuntimeWatchWriteResult RuntimeWatchCell::write(Value value) {

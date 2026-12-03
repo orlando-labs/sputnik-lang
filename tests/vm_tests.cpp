@@ -5488,6 +5488,100 @@ void test_iterator_block_trace_and_step_budget() {
          "frameless-eligible integer blocks still consume the macro step budget");
 }
 
+void test_integer_callback_calls() {
+  using namespace sputnik::runtime;
+  const auto ordinary = execute_emitted_init(
+      "total = 0\n"
+      "callback = |unused|: total += 1\n"
+      "callback([\"row\"])\ncallback(null)\ncallback(1.5)\n"
+      "[[\"a\"], [\"b\"]].each(&callback)\n"
+      "identity = |value|: value\n"
+      "[total == 5, identity(1.5) == 1.5, identity(\"text\") == \"text\"]\n");
+  expect(ordinary.ok() && ordinary.value.is_list(), "integer callback calls execute");
+  for (const auto &check : ordinary.value.as_list()->items)
+    expect(check.is_bool() && check.as_bool(), "unused arguments and used non-integer fallback");
+
+  const auto emitted = emit_ok("total = 0\nKernel.watch(total)\n"
+                               "callback = |unused|: total += 1\n"
+                               "callback([1])\ncallback(null)\ntotal\n");
+  RuntimeWorld world(emitted.module);
+  const auto watched = world.execute(emitted.module.init.entry_code_id);
+  expect(watched.ok() && watched.value.as_integer() == 2 &&
+             watched.watch_events.size() == 3 &&
+             watched.watch_events[2].new_revision == 2,
+         "direct callback preserves watched capture writes");
+
+  const auto overflow = execute_emitted_init(
+      "total = 9223372036854775807\n"
+      "callback = |unused|: total += 1\n"
+      "try:\n  callback(null)\nrescue OverflowError:\n  null\ntotal\n");
+  expect(overflow.ok() && overflow.value.is_integer() &&
+             overflow.value.as_integer() == INT64_MAX,
+         "overflow fallback does not commit a partial capture write");
+
+  const auto sum = emit_ok("total = 0\ncallback = |unused|: total += 1\n"
+                          "i = 0\nwhile i < 100:\n  callback(null)\n  i += 1\ntotal\n");
+  RuntimeVmExecutionContext limited;
+  limited.step_budget = 50;
+  const auto exhausted = execute_runtime_vm(sum.module, std::move(limited),
+      sum.module.init.entry_code_id, {}, Value::null(), Value::null());
+  expect(exhausted.fault && exhausted.fault->error_name == "BudgetError",
+         "direct integer callbacks obey the step budget");
+}
+
+void test_structured_callback_calls() {
+  using namespace sputnik::runtime;
+  const auto emitted = emit_ok(
+      "calls = 0\ntotal = 0\nKernel.watch(calls)\nKernel.watch(total)\n"
+      "callback = |row|:\n  calls += 1\n  total += row[0].length\n"
+      "callback([\"😀é\"])\ncallback([\"abc\"])\n"
+      "[calls, total]\n");
+  RuntimeWorld world(emitted.module);
+  const auto watched = world.execute(emitted.module.init.entry_code_id);
+  expect(watched.ok() && watched.value.as_list()->items[0].as_integer() == 2 &&
+             watched.value.as_list()->items[1].as_integer() == 5 &&
+             watched.watch_events.size() == 6,
+         "structured callbacks fall back for watched captures and preserve every write");
+  const auto failure = execute_emitted_init(
+      "calls = 0\ntotal = 0\n"
+      "callback = |row|:\n  calls += 1\n  total += row[0].length\n"
+      "callback([\"😀é\"])\n"
+      "try:\n  callback([])\nrescue IndexError:\n  null\n"
+      "[calls, total]\n");
+  expect(failure.ok() && failure.value.as_list()->items[0].as_integer() == 2 &&
+             failure.value.as_list()->items[1].as_integer() == 2,
+         "speculation declines without committing captures before the ordinary error path");
+  const auto budgeted = emit_ok("count = 0\n"
+      "100.times |i|: count += [\"abc\"][0].length\ncount\n");
+  RuntimeVmExecutionContext context; context.step_budget = 50;
+  const auto stopped = execute_runtime_vm(budgeted.module, std::move(context),
+      budgeted.module.init.entry_code_id, {}, Value::null(), Value::null());
+  expect(stopped.fault && stopped.fault->error_name == "BudgetError",
+         "structured callback still consumes the execution budget");
+}
+
+void test_owned_string_lifetime() {
+  using namespace sputnik::runtime;
+  std::weak_ptr<RuntimeHeapStringValue> weak;
+  {
+    Value text = Value::owned_string(std::string("a\0b", 3));
+    auto exported = text.as_heap_string();
+    weak = exported;
+    Value copy = text;
+    text.reset();
+    expect(copy.is_heap_string() && copy.heap_string_ptr()->text == std::string("a\0b", 3),
+           "coallocated string copies retain binary text");
+    copy.reset();
+    expect(!weak.expired() && exported->text.size() == 3,
+           "exported alias owns string after the final Value release");
+    exported.reset();
+  }
+  expect(weak.expired(), "coallocated string owner is reclaimed after the final alias");
+  auto a = Value::owned_string("мир");
+  auto b = Value::owned_string("мир");
+  expect(value_equals(a,b), "coallocated strings preserve content equality");
+}
+
 void test_runtime_watch_stream_cursor_and_overflow() {
   const sputnik::bytecode::EmitResult emit_result = emit_ok("x = 1\n"
                                                           "Kernel.watch(x)\n"
@@ -13845,6 +13939,9 @@ int main() {
   test_runtime_watch_local_storage_replacement();
   test_iterator_block_watched_accumulator();
   test_iterator_block_trace_and_step_budget();
+  test_integer_callback_calls();
+  test_structured_callback_calls();
+  test_owned_string_lifetime();
   test_runtime_watch_stream_cursor_and_overflow();
   test_runtime_watch_activity_hook_runs_after_publication_and_is_advisory();
   test_runtime_watch_stream_wait_timeout_and_wakeup();

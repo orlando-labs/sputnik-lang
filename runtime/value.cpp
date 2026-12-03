@@ -267,6 +267,15 @@ Value
 Value::heap_string(std::shared_ptr<RuntimeHeapStringValue> value) {
   return {std::move(value)};
 }
+Value Value::owned_string(std::string text) {
+  auto owned = std::make_shared<RuntimeHeapStringValue>();
+  owned->text = std::move(text);
+  return Value::heap_string(std::move(owned));
+}
+const RuntimeHeapStringValue *Value::heap_string_ptr() const noexcept {
+  const auto *owned = std::get_if<std::shared_ptr<RuntimeHeapStringValue>>(&payload);
+  return owned ? owned->get() : nullptr;
+}
 
 Value Value::class_object(std::uint32_t class_index) {
   return {ClassObjectValue{class_index}};
@@ -855,6 +864,24 @@ Value Value::make_tail(ValueTailKind kind, std::shared_ptr<void> ptr) {
   v.tag_ = ValueTag::Tail;
   v.u_.tail = new ValueTailBox(kind, std::move(ptr));
   return v;
+}
+
+Value Value::owned_string(std::string text) {
+  struct Storage {
+    RuntimeHeapStringValue resource;
+    ValueTailBox box{ValueTailKind::HeapString, {}};
+  };
+  auto owner = std::make_shared<Storage>();
+  owner->resource.text = std::move(text);
+  owner->box.ptr = std::shared_ptr<RuntimeHeapStringValue>(owner, &owner->resource);
+  owner->box.shared_owner = true;
+  Value value;
+  value.tag_ = ValueTag::Tail;
+  value.u_.tail = &owner->box;
+  return value;
+}
+const RuntimeHeapStringValue *Value::heap_string_ptr() const noexcept {
+  return is_heap_string() ? static_cast<const RuntimeHeapStringValue *>(u_.tail->ptr.get()) : nullptr;
 }
 
 Value Value::new_foreign_handle(RuntimeForeignHandle *&handle) {

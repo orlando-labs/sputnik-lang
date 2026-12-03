@@ -10,6 +10,7 @@
     "sources": ["buffers.c"],
     "symbols": [
       {"logical": "buffers.sum", "symbol": "call_buffers_sum"},
+      {"logical": "buffers.existing", "symbol": "call_buffers_existing"},
       {"logical": "buffers.churn", "symbol": "call_buffers_churn"},
       {"logical": "buffers.fail", "symbol": "call_buffers_fail"},
       {"logical": "buffers.list_at", "symbol": "call_buffers_list_at"},

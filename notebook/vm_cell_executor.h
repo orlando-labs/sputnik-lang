@@ -99,6 +99,7 @@ public:
   void set_project_inputs(std::shared_ptr<const runtime::NotebookInputSnapshot> values) {
     project_inputs_ = std::move(values);
   }
+  void set_project_directory(std::string value) { project_directory_ = std::move(value); }
   void set_project_images(std::shared_ptr<const runtime::NotebookImageInputs> values) {
     project_images_ = std::move(values);
   }
@@ -129,6 +130,7 @@ private:
   std::string validation_error_;
   std::map<std::string, std::string> exports_;
   std::shared_ptr<const runtime::NotebookInputSnapshot> project_inputs_;
+  std::string project_directory_;
   std::shared_ptr<const runtime::NotebookImageInputs> project_images_;
   std::shared_ptr<const runtime::NotebookAudioInputs> project_audio_inputs_;
   std::shared_ptr<const std::vector<runtime::NotebookAudioComponent>> project_audio_;

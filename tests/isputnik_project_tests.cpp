@@ -1242,7 +1242,33 @@ void test_module_diagnostics_use_raw_source_coordinates() {
 
 } // namespace
 
+static void test_resource_root_uses_book_directory() {
+  TempDirectory temporary;
+  auto document = project_document();
+  document.sheets[0].cells.resize(1);
+  auto directory = std::filesystem::canonical(temporary.path) / "audio.sputnikbook";
+  const auto expected = (directory / "resources").string();
+  document.sheets[0].cells[0].source = "notebook.resource_root == \"" + expected + "\"\n";
+  auto project = sputnik::notebook::create_project(directory, document);
+  Session session;
+  load_project_into_session(&session, project);
+  evaluate_from(&session, 0, true, false, false);
+  expect(session.cells[0].ok && session.cells[0].result == "true",
+         "resource root must belong to the book, independent of host cwd: " + session.cells[0].result + " / " + session.cells[0].error + " / " + session.environment_error);
+  const auto moved = std::filesystem::canonical(temporary.path) / "moved.sputnikbook";
+  std::filesystem::rename(directory, moved);
+  auto moved_project = sputnik::notebook::load_project(moved);
+  moved_project.document.sheets[0].cells[0].source = "notebook.resource_root == \"" + (moved / "resources").string() + "\"\n";
+  sputnik::notebook::save_project(&moved_project, moved_project.document);
+  Session reopened;
+  load_project_into_session(&reopened, moved_project);
+  evaluate_from(&reopened, 0, true, false, false);
+  expect(reopened.cells[0].ok && reopened.cells[0].result == "true",
+         "resource root must follow a moved book");
+}
+
 int main() {
+  test_resource_root_uses_book_directory();
   test_load_is_document_only_and_roundtrip_preserves_unrelated_sheets();
   test_code_edit_reorder_delete_and_new_ids_are_persisted();
   test_opaque_cells_are_read_only_and_block_evaluation();

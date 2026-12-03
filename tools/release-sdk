@@ -1,0 +1,129 @@
+#!/bin/bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+target=${1:?usage: tools/release-sdk macos-arm64|linux-x86_64 OUTPUT}
+output=${2:?output directory required}
+version=$("$root/build/sputnik" --version)
+version=${version#sputnik }
+case "$target:$(uname -s):$(uname -m)" in
+  macos-arm64:Darwin:arm64|linux-x86_64:Linux:x86_64) ;;
+  *) echo "Build the SDK on its actual target: $target" >&2; exit 1 ;;
+esac
+mkdir -p "$output"
+output=$(cd "$output" && pwd -P)
+name="sputnik-$version-$target"
+stage="$output/$name"
+[[ ! -e "$stage" ]] || { echo "Refusing to overwrite stage: $stage" >&2; exit 1; }
+mkdir -p "$stage/bin" "$stage/libexec/bin" "$stage/libexec/lib" "$stage/licenses"
+list=$(mktemp)
+trap 'rm -f "$list"' EXIT
+git -C "$root" ls-files -z --cached --others --exclude-standard > "$list"
+while IFS= read -r -d '' relative; do
+  case "$relative" in
+    buildsys/*|bytecode/*|frontend/*|frozen/*|mk/*|notebook/*|optimizer/*|package/*|packages/*|profile/*|runtime/*|spec/*|third_party/*|tools/*|Makefile|LICENSE*) ;;
+    *) continue ;;
+  esac
+  [[ -f "$root/$relative" ]] || continue
+  mkdir -p "$stage/$(dirname "$relative")"
+  cp -p "$root/$relative" "$stage/$relative"
+done < "$list"
+git -C "$root" rev-parse HEAD > "$stage/release-revision.txt"
+printf '%s\n' "$version" > "$stage/release-version.txt"
+for certificate in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt; do
+  if [[ -f "$certificate" ]]; then cp "$certificate" "$stage/ca-certificates.crt"; break; fi
+done
+for binary in sputnik isputnik; do
+  cp "$root/build/$binary" "$stage/libexec/bin/$binary"
+  cat > "$stage/bin/$binary" <<'WRAPPER'
+#!/bin/sh
+set -eu
+entry=$0
+case "$entry" in */*) ;; *) entry=$(command -v "$entry") ;; esac
+while [ -L "$entry" ]; do
+  link=$(readlink "$entry")
+  case "$link" in /*) entry=$link ;; *) entry=$(dirname "$entry")/$link ;; esac
+done
+root=$(CDPATH= cd -- "$(dirname "$entry")/.." && pwd -P)
+export SPUTNIK_NATIVE_RUNTIME_ROOT=${SPUTNIK_NATIVE_RUNTIME_ROOT:-$root}
+if [ -z "${SSL_CERT_FILE:-}" ] && [ -z "${SSL_CERT_DIR:-}" ]; then
+  export SSL_CERT_FILE="$root/ca-certificates.crt"
+fi
+export LD_LIBRARY_PATH="$root/libexec/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$root/libexec/bin/${entry##*/}" "$@"
+WRAPPER
+  chmod 755 "$stage/bin/$binary" "$stage/libexec/bin/$binary"
+done
+if [[ "$target" == macos-arm64 ]]; then
+  originals=("$root/build/sputnik" "$root/build/isputnik")
+  outputs=("$stage/libexec/bin/sputnik" "$stage/libexec/bin/isputnik")
+  index=0
+  while (( index < ${#originals[@]} )); do
+    source=${originals[$index]}
+    destination=${outputs[$index]}
+    while IFS= read -r dependency; do
+      case "$dependency" in
+        /System/Library/*|/usr/lib/*) continue ;;
+        /*) resolved=$dependency ;;
+        @rpath/*|@loader_path/*) resolved="$(dirname "$source")/${dependency##*/}" ;;
+        *) echo "Unresolved dependency: $dependency" >&2; exit 1 ;;
+      esac
+      [[ -f "$resolved" ]] || { echo "Missing $resolved" >&2; exit 1; }
+      library="$stage/libexec/lib/${dependency##*/}"
+      if [[ ! -f "$library" ]]; then
+        cp -L "$resolved" "$library"
+        chmod u+w "$library"
+        install_name_tool -id "@rpath/${dependency##*/}" "$library"
+        originals+=("$resolved"); outputs+=("$library")
+        for notice in LICENSE.txt LICENSE LICENCE.md COPYING COPYING.LESSERv3; do
+          if [[ -f "$(dirname "$resolved")/../$notice" ]]; then
+            cp "$(dirname "$resolved")/../$notice" "$stage/licenses/${dependency##*/}-$notice"
+          fi
+        done
+      fi
+      install_name_tool -change "$dependency" "@rpath/${dependency##*/}" "$destination"
+    done < <(otool -L "$source" | sed -E '1d; s/^[[:space:]]*//; s/ \(compatibility version.*$//')
+    if (( index < 2 )); then
+      install_name_tool -add_rpath @executable_path/../lib "$destination"
+    else
+      install_name_tool -add_rpath @loader_path "$destination"
+    fi
+    index=$((index + 1))
+  done
+  for file in "${outputs[@]}"; do codesign --force --sign - "$file"; codesign --verify --strict "$file"; done
+else
+  cp -L /opt/pcre2/lib/libpcre2-8.so.0 "$stage/libexec/lib/libpcre2-8.so.0"
+  if [[ -f /opt/pcre2/share/doc/pcre2/LICENSE ]]; then
+    cp /opt/pcre2/share/doc/pcre2/LICENSE "$stage/licenses/PCRE2.txt"
+  fi
+fi
+cat > "$stage/README.md" <<EOF
+# Sputnik $version
+
+Keep this directory together. Run bin/sputnik --version and bin/isputnik --eval '6 * 7'.
+Add bin/ to PATH to use the SDK from another directory. Runtime sources for native
+compilation and native-extension headers are included. Archives are built on the
+advertised platform; macOS binaries are ad-hoc signed, without notarization.
+
+macOS: Apple Silicon, macOS 26.0+. Native builds need Xcode Command Line Tools
+and development libraries from Homebrew: openssl@3 pcre2 libyaml libarchive nettle gmp.
+Linux: x86-64, glibc 2.36+. Debian 12 runtime dependencies: ca-certificates libssl3
+libyaml-0-2 libarchive13 libncurses6 zlib1g. Native builds additionally need clang,
+build-essential libssl-dev libpcre2-dev libyaml-dev libarchive-dev zlib1g-dev.
+For native builds set CPATH/LIBRARY_PATH to installed development-library locations
+when they are outside compiler defaults. Native package installation requires
+explicit --allow-native and, for source variants, --build-from-source.
+
+The exact source revision and release identity are in release-revision.txt and
+release-version.txt. Bundled library notices are in licenses/; corresponding
+macOS third-party sources are published alongside Notebook 0.4.2 at
+https://sputnik-lang.online/downloads/notebook/0.4.2/third-party-sources.tar.gz.
+EOF
+cp "$root/docs/releases/$version.md" "$output/release-notes.md"
+cp "$stage/README.md" "$output/README.md"
+COPYFILE_DISABLE=1 tar -czf "$output/$name.tar.gz" -C "$output" "$name"
+if command -v shasum >/dev/null; then
+  (cd "$output" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+else
+  (cd "$output" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+fi
+echo "Prepared $output/$name.tar.gz"

@@ -88,6 +88,29 @@ SputnikValue sputnik_make_str(SputnikCtx *cx, const char *ptr, size_t len);
 SputnikValue sputnik_make_bytes(SputnikCtx *cx, const uint8_t *ptr, size_t len);
 SputnikValue sputnik_make_list(SputnikCtx *cx, const SputnikValue *items, size_t count);
 
+/* Copy a batch of UTF-8 string records without call-arena entries for every
+ * intermediate field/list. Ends are cumulative, monotone field counts; equal
+ * ends encode empty records. Input views need only live for this call.
+ * Returns an ordinary mutable Array[Array[Str]], with independent row arrays.
+ * Optional additive ABI: extensions may retain the scalar builders as fallback.
+ */
+#define SPUTNIK_STR_TABLE_ABI_VERSION 1u
+typedef struct SputnikStrView { const char *ptr; size_t len; } SputnikStrView;
+SputnikValue sputnik_make_str_table(SputnikCtx *cx, const SputnikStrView *fields,
+    size_t field_count, const size_t *row_ends, size_t row_count);
+
+/* Visit a bounded table with one ordinary callback per row. Null keys select
+ * arrays; otherwise keys/snapshot are matching Str arrays and rows must have
+ * that width. On a shape/header change, return OK at the first unvisited row
+ * so a caller can apply its general policy. The cursor advances BEFORE the
+ * callback; stop/fault/nonlocal return never deliver a later row. No values
+ * or borrowed pointers are retained after this call. */
+#define SPUTNIK_ROW_VISIT_ABI_VERSION 1u
+typedef struct SputnikRowCursor { int64_t rows_read; int stopped; } SputnikRowCursor;
+SputnikStatus sputnik_visit_rows(SputnikCtx *cx, SputnikValue rows,
+    SputnikValue keys, SputnikValue snapshot, SputnikValue block,
+    SputnikRowCursor *cursor, size_t *next);
+
 /* Wrap a foreign pointer as a `native class` handle tagged `tag`. The
  * ownership/reclaim declared for `tag` in the package manifest governs teardown
  * (deterministic destroy! for owned/collected; GC reclaim only for collected).

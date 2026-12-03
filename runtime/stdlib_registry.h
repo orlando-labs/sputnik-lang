@@ -135,6 +135,29 @@ public:
   // --- value construction (used by parsers) ----------------------------------
   // Build a List value from `items`.
   virtual Value stdlib_make_list(std::vector<Value> items) = 0;
+  virtual StdlibBlockResult stdlib_visit_rows(const void *frame, const Value &,
+      const Value &, const Value &, const Value &, SputnikRowCursor *, std::size_t *) {
+    stdlib_raise_runtime_error(frame, "NativeError", "host does not support row visitation");
+    return {};
+  }
+
+  // Bounded parser output. Hosts may batch literal-name resolution; strings
+  // still use the same representation and ownership as the scalar producer.
+  virtual Value stdlib_make_str_table(const SputnikStrView *fields,
+      const std::size_t *ends, std::size_t rows) {
+    std::vector<Value> result;
+    result.reserve(rows);
+    std::size_t first = 0;
+    for (std::size_t row = 0; row < rows; ++row) {
+      std::vector<Value> values;
+      values.reserve(ends[row] - first);
+      for (; first < ends[row]; ++first)
+        values.push_back(stdlib_string_value_from_text(
+            std::string(fields[first].ptr ? fields[first].ptr : "", fields[first].len)));
+      result.push_back(stdlib_make_list(std::move(values)));
+    }
+    return stdlib_make_list(std::move(result));
+  }
 
   // Build a Tuple value from `items`.
   virtual Value stdlib_make_tuple(std::vector<Value> items) = 0;

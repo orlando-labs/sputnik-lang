@@ -8,6 +8,7 @@ native def fail() from "buffers.fail"
 native def list_at(items, index) from "buffers.list_at"
 native def new_counter(value) from "buffers.counter_new"
 native def counter_reclaims() from "buffers.counter_reclaims"
+native def _existing(value) from "buffers.existing"
 
 native class Counter from "buffers.Counter.long.native.tag" collected:
   def read() from "buffers.counter_read"
@@ -22,6 +23,23 @@ def check(value): raise ValueError("call buffer regression") unless value
 class PlainCounter:
   def read(): 43
   def typed_value(value): value
+
+class ValidatedCounter:
+  attr core
+  attr hook
+
+  def init(data):
+    value = data
+    @core = _existing((&value)) or new_counter((&value))
+
+  def after_init!(): @hook = @core.read
+
+def make_validated(value): ValidatedCounter(value)
+
+class AlternateValidatedCounter < ValidatedCounter:
+  def init(data): @core = new_counter(69)
+
+def polymorphic_validated(factory, value): factory(value)
 
 def mixed_read(receiver): receiver.read
 def mixed_value(receiver, value): receiver.typed_value(value)
@@ -239,5 +257,24 @@ def main():
   rescue LifetimeError:
     true
   check(dead_receiver and counter_reclaims() == 7)
+  validated_source = new_counter(67)
+  100.times:
+    validated = make_validated(validated_source)
+    check(validated.core.read == 67 and validated.hook == 67)
+  check(make_validated(68).core.read == 68)
+  # Foreign aliases retain the shared tombstone; the raw fallback stays lazy.
+  check(validated_source.destroy!)
+  failed_validation = false
+  try:
+    make_validated(validated_source)
+  rescue LifetimeError:
+    failed_validation = true
+  check(failed_validation)
+  # A polymorphic constructor site preserves class, init and after_init! dispatch.
+  other_source = new_counter(70)
+  20.times:
+    check(polymorphic_validated(ValidatedCounter, other_source).core.read == 70)
+    check(polymorphic_validated(AlternateValidatedCounter, other_source).hook == 69)
+  check(other_source.destroy!)
   print "PASS native call buffers"
   0

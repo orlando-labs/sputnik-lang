@@ -995,6 +995,7 @@ std::shared_ptr<const sputnik::runtime::NotebookImageInputs> image_inputs_for_ce
 
 EvalView evaluate_backend_cell(SessionBackend *backend,
                                sputnik::notebook::CellId id,
+                               const std::string &project_directory,
                                std::shared_ptr<const sputnik::runtime::NotebookInputSnapshot> project_inputs,
                                std::shared_ptr<const sputnik::runtime::NotebookImageInputs> project_images,
                                std::shared_ptr<const std::vector<sputnik::runtime::NotebookAudioComponent>> project_audio,
@@ -1019,6 +1020,7 @@ EvalView evaluate_backend_cell(SessionBackend *backend,
       backend->world.get(), manifest->code_id, manifest->descriptors,
       manifest->cell_id);
   adapter.set_project_inputs(std::move(project_inputs));
+  adapter.set_project_directory(project_directory);
   if (const auto exports = backend->exports.find(id); exports != backend->exports.end())
     adapter.set_exports(exports->second);
   adapter.set_project_images(std::move(project_images));
@@ -1214,7 +1216,7 @@ execute_automatic_plan(Session *session, SessionBackend *backend,
         progress(session, index);
       }
     }
-    EvalView view = evaluate_backend_cell(backend, step.id, session->project_inputs, image_inputs_for_cell(*session), session->project_audio, session->project_audio_inputs, session->output_observer);
+    EvalView view = evaluate_backend_cell(backend, step.id, session->package_search_directory, session->project_inputs, image_inputs_for_cell(*session), session->project_audio, session->project_audio_inputs, session->output_observer);
     const bool ok = view.ok;
     apply_eval(session, index, std::move(view));
     if (!ok) {
@@ -1472,7 +1474,7 @@ void evaluate_rebuilt_backend(
         progress(session, index);
       }
     }
-    EvalView view = evaluate_backend_cell(active, step.id, session->project_inputs, image_inputs_for_cell(*session), session->project_audio, session->project_audio_inputs, session->output_observer);
+    EvalView view = evaluate_backend_cell(active, step.id, session->package_search_directory, session->project_inputs, image_inputs_for_cell(*session), session->project_audio, session->project_audio_inputs, session->output_observer);
     if (!view.ok) {
       unavailable.insert(step.id);
     }
@@ -2662,7 +2664,7 @@ void evaluate_from_with_progress(Session *session, std::size_t start,
         progress(session, i);
       }
     }
-    EvalView view = evaluate_backend_cell(session->backend.get(), id, session->project_inputs, image_inputs_for_cell(*session), session->project_audio, session->project_audio_inputs, session->output_observer);
+    EvalView view = evaluate_backend_cell(session->backend.get(), id, session->package_search_directory, session->project_inputs, image_inputs_for_cell(*session), session->project_audio, session->project_audio_inputs, session->output_observer);
     const bool ok = view.ok;
     apply_eval(session, i, std::move(view));
     if (!ok) {

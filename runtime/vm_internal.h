@@ -260,6 +260,7 @@ struct QuickCode {
   std::vector<std::uint32_t> forward_arg_regs;
   std::unique_ptr<UnaryForward> unary_forward;
   bool inline_integer_body = false;
+  bool inline_value_body = false;
   bool indexed_adapter = false;
 };
 

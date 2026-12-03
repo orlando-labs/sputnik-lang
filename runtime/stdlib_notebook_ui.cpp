@@ -98,7 +98,12 @@ SendStatus dispatch_stopwatch(NativeStdlibCall &call) {
 }
 RuntimeNativeModuleDescriptor descriptor() {
   return {{{"notebook.ui.Stopwatch", RuntimeNativeTypeKind::NotebookStopwatch}, {"notebook.ui.AudioCodec", RuntimeNativeTypeKind::AudioCodec}},
-          {{RuntimeNativeTypeKind::NotebookStopwatch, &dispatch_stopwatch}, {RuntimeNativeTypeKind::AudioCodec, &dispatch_AudioCodec}}, {}, {}, {}};
+          {{RuntimeNativeTypeKind::NotebookStopwatch, &dispatch_stopwatch}, {RuntimeNativeTypeKind::AudioCodec, &dispatch_AudioCodec},
+           {RuntimeNativeTypeKind::Notebook, +[](NativeStdlibCall &call) {
+             if (call.selector != "resource_root") return SendStatus::NotHandled;
+             if (!call.require_arity(0) || !call.kw_args.empty() || !call.require_no_block()) return SendStatus::Faulted;
+             *call.out = Value::null(); return SendStatus::Matched;
+           }}}, {}, {}, {}};
 }
 }
 void register_notebook_ui(NativeRegistry &registry) { register_native_module_descriptor(registry, descriptor()); }

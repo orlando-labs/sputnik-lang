@@ -2242,7 +2242,7 @@ bool native_cpp_lookup_const_supported(
   const std::string path_text =
       native_cpp_constant_path_text(module, path_const_id);
   static const std::set<std::string> native_stdlib_bridge_paths = {
-      "net", "net.unix", "fs.Path", "net.http", "net.http.Client", "net.http.Server",
+      "notebook", "net", "net.unix", "fs.Path", "net.http", "net.http.Client", "net.http.Server",
       "net.http.Request", "net.http.RequestBody", "net.http.ServerRequest",
       "net.http.ServerResponse"};
   if (native_stdlib_bridge_paths.find(path_text) !=
@@ -3081,6 +3081,7 @@ bool native_cpp_code_supported(const sputnik::bytecode::BcModule &module,
           kw_count == 0U && no_block;
       const bool fs_read_send = selector == "read_bytes" && pos_count == 1U &&
                                 no_block && kw_allowed({"limit"});
+      const bool notebook_resource_send = selector == "resource_root" && pos_count == 0U && kw_count == 0U && no_block;
       const bool fs_direct_send = std::set<std::string>{
           "File", "open", "sync!", "read_text", "write_text", "write_bytes", "atomic_write_text", "atomic_write_bytes",
           "entries", "exists?", "file?", "dir?", "metadata", "symlink?", "mkdir", "mkdir_p", "remove", "rename", "copy", "lock", "sync",
@@ -3308,13 +3309,13 @@ bool native_cpp_code_supported(const sputnik::bytecode::BcModule &module,
           !argparser_send && !fs_path_send && !fs_read_send && !fs_direct_send && !atomic_send && !mutex_send &&
           !channel_send && !io_send && !byte_buffer_send && !task_send && !http_send &&
           !system_send && !threaded_send && !sputnik_send && !result_send &&
-          !error_send &&
+          !error_send && !notebook_resource_send &&
           !declared_error_send && !triple_eq_send && !user_send) {
         *reason = "unsupported SEND selector '" + selector + "' at pc " +
                   std::to_string(pc) + " still uses VM fallback";
         return false;
       }
-      if (!json_send && !codec_send && !digest_send && !signature_send &&
+      if (!notebook_resource_send && !json_send && !codec_send && !digest_send && !signature_send &&
           !range_send &&
           !random_send && !time_send && !uuid_send && !regexp_send &&
           !regexp_replace_send && !url_send && !math_send && !benchmark_send &&
@@ -5970,6 +5971,8 @@ emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
             native_module_expr = "NativeValue::task_module()";
           } else if (name == "system") {
             native_module_expr = "NativeValue::runtime_handle(sputnik::runtime::Value::native_type(sputnik::runtime::RuntimeNativeTypeKind::System))";
+          } else if (name == "notebook") {
+            native_module_expr = "NativeValue::runtime_handle(sputnik::runtime::Value::native_type(sputnik::runtime::RuntimeNativeTypeKind::Notebook))";
           } else if (name == "SecureRandom") {
             native_module_expr = "NativeValue::secure_random_module()";
           } else if (name == "Uuid" || name == "UUID") {
@@ -24158,6 +24161,11 @@ static NativeValue native_channel_send(
          "  case NativeValue::Tag::FsModule:\n"
          "    return native_fs_direct_send(receiver, selector, args, kwargs, block);\n"
          "  case NativeValue::Tag::RuntimeHandle:\n"
+         "    if (as_native_runtime_handle(receiver)->value.is_native_type() && as_native_runtime_handle(receiver)->value.as_native_type().kind == sputnik::runtime::RuntimeNativeTypeKind::Notebook) {\n"
+         "      if (selector != \"resource_root\") native_host_io_error(\"NoMethodError\", \"notebook operation requires a notebook host\");\n"
+         "      if (!args.empty() || !kwargs.empty() || block.tag != NativeValue::Tag::Null) native_host_io_error(\"ArgumentError\", \"notebook.resource_root accepts no arguments\");\n"
+         "      return NativeValue::nullv();\n"
+         "    }\n"
          "    if (native_byte_buffer_receiver(receiver)) return native_byte_buffer_send(receiver, selector, args, kwargs, block);\n"
          "    if (native_host_io_receiver(receiver)) return native_host_io_send(receiver, selector, args, kwargs, block);\n"
          "    if (as_native_runtime_handle(receiver)->value.is_native_type() && as_native_runtime_handle(receiver)->value.as_native_type().kind == sputnik::runtime::RuntimeNativeTypeKind::Net && selector == \"unix\" && args.empty() && kwargs.empty() && block.tag == NativeValue::Tag::Null) return NativeValue::runtime_handle(sputnik::runtime::Value::native_type(sputnik::runtime::RuntimeNativeTypeKind::NetUnix));\n"
@@ -26064,6 +26072,43 @@ static SputnikValue sputnik_native_ext_make_list(void *opaque,
   }
   return state->push(NativeValue::list(std::move(values)));
 }
+static SputnikValue sputnik_native_ext_make_str_table(void *opaque,
+    const SputnikStrView *fields, std::size_t,
+    const std::size_t *row_ends, std::size_t row_count) {
+  auto *state = sputnik_native_ext_state(opaque);
+  std::vector<NativeValue> rows;
+  std::vector<NativeValue> cached(64);
+  std::vector<SputnikStrView> previous_fields(64);
+  std::vector<unsigned char> cached_fields(64, 0);
+  rows.reserve(row_count);
+  std::size_t first = 0;
+  for (std::size_t row = 0; row < row_count; ++row) {
+    std::vector<NativeValue> values;
+    values.reserve(row_ends[row] - first);
+    std::size_t column = 0;
+    for (; first < row_ends[row]; ++first) {
+      const auto &field = fields[first];
+      const bool cacheable = column < cached.size() && field.len <= 64;
+      if (cacheable && cached_fields[column] &&
+          previous_fields[column].len == field.len &&
+          std::string_view(previous_fields[column].ptr ? previous_fields[column].ptr : "", field.len) ==
+              std::string_view(field.ptr ? field.ptr : "", field.len)) {
+        values.push_back(cached[column]);
+      } else {
+        values.push_back(NativeValue::heap_string(
+            std::string(field.ptr ? field.ptr : "", field.len)));
+        if (cacheable) {
+          previous_fields[column] = field;
+          cached[column] = values.back();
+          cached_fields[column] = 1;
+        }
+      }
+      ++column;
+    }
+    rows.push_back(NativeValue::list(std::move(values)));
+  }
+  return state->push(NativeValue::list(std::move(rows)));
+}
 static SputnikValue sputnik_native_ext_make_handle(void *opaque, const char *tag,
                                                void *ptr) {
   SputnikNativeExtensionState *state = sputnik_native_ext_state(opaque);
@@ -26149,6 +26194,48 @@ static SputnikStatus sputnik_native_ext_call_block(void *opaque, SputnikValue bl
   }
   return SPUTNIK_ERR;
 }
+static SputnikStatus sputnik_native_ext_visit_rows(void *opaque, SputnikValue input,
+    SputnikValue names, SputnikValue snapshot, SputnikValue callback,
+    SputnikRowCursor *cursor, std::size_t *next) {
+  auto *state = sputnik_native_ext_state(opaque);
+  const NativeValue table = state->resolve(input), keys = state->resolve(names),
+      saved = state->resolve(snapshot), block = state->resolve(callback);
+  try {
+    const auto &rows = as_list(table).items;
+    std::vector<std::pair<NativeValue, NativeValue>> shape;
+    std::vector<std::size_t> positions;
+    if (keys.tag != NativeValue::Tag::Null) {
+      const auto &fields = as_list(saved).items;
+      for (std::size_t i = 0; i < fields.size(); ++i) {
+        if (!native_value_is_string(fields[i])) return state->fail("TypeError", "row keys must be strings");
+        auto found = std::find_if(shape.begin(), shape.end(),
+            [&](const auto &entry) { return native_value_equal(entry.first, fields[i]); });
+        if (found != shape.end()) positions[found - shape.begin()] = i;
+        else { shape.emplace_back(fields[i], NativeValue::nullv()); positions.push_back(i); }
+      }
+    }
+    for (; *next < rows.size() && !cursor->stopped; ++*next) {
+      NativeValue row = rows[*next];
+      if (keys.tag != NativeValue::Tag::Null) {
+        if (!native_value_equal(keys, saved) || row.tag != NativeValue::Tag::List ||
+            as_list(row).items.size() != as_list(saved).items.size()) break;
+        auto entries = shape;
+        const auto &fields = as_list(row).items;
+        for (std::size_t i = 0; i < entries.size(); ++i) entries[i].second = fields[positions[i]];
+        row = NativeValue::map_entries(std::move(entries), false);
+      }
+      cursor->rows_read = profile_add_int64(cursor->rows_read, 1);
+      NativeCycleScope callback_scope;
+      (void)sputnik_native_call_value(block, {row}, {}, NativeValue::nullv());
+    }
+    return SPUTNIK_OK;
+  } catch (const NativeRaised &raised) { state->raised.emplace(raised);
+  } catch (const NativeNonlocalReturn &signal) { state->nonlocal_return.emplace(signal);
+  } catch (const NativeThrown &signal) { state->scoped_break.emplace(NativeThrown{signal.tag, signal.value, {}});
+  } catch (const sputnik::runtime::RuntimeTaskCancelled &) { state->fail("CancelledError", "task cancelled");
+  } catch (const std::exception &error) { state->fail("RuntimeError", error.what()); }
+  return SPUTNIK_ERR;
+}
 static int64_t sputnik_native_ext_block_required_args(void *opaque, SputnikValue block) {
   return sputnik_native_block_required_args(sputnik_native_ext_state(opaque)->resolve(block));
 }
@@ -26189,6 +26276,8 @@ static const sputnik::runtime::SputnikExtDirectOps &sputnik_native_ext_ops() {
     value.make_str = &sputnik_native_ext_make_str;
     value.make_bytes = &sputnik_native_ext_make_bytes;
     value.make_list = &sputnik_native_ext_make_list;
+    value.make_str_table = &sputnik_native_ext_make_str_table;
+    value.visit_rows = &sputnik_native_ext_visit_rows;
     value.make_handle = &sputnik_native_ext_make_handle;
     value.fault = &sputnik_native_ext_fault;
     value.call_block = &sputnik_native_ext_call_block;

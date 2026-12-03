@@ -66,6 +66,15 @@
   SendStatus apply_notebook_show(Frame &frame, const std::string &selector,
       const std::vector<Value> &args, const Value &block,
       const std::vector<std::pair<std::uint32_t, Value>> &kw_args, Value *out) {
+    if (selector == "resource_root") {
+      if (!args.empty() || !kw_args.empty() || !block.is_null()) {
+        set_fault(frame, "ArgumentError", "notebook.resource_root accepts no arguments");
+        return SendStatus::Faulted;
+      }
+      *out = notebook_cell_context_.project_directory.empty() ? Value::null() :
+          string_value_from_text((std::filesystem::path(notebook_cell_context_.project_directory) / "resources").string());
+      return SendStatus::Matched;
+    }
     if (selector == "import_value") {
       if (args.size() != 1 || !args[0].is_string() || !kw_args.empty() || !block.is_null()) {
         set_fault(frame, "TypeError", "notebook.import_value requires a string name");

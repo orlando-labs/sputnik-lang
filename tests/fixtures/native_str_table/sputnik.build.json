@@ -1,0 +1,1 @@
+{"schema":"sputnik.build.v1","name":"test.str_table","root":"test.str_table","profiles":{"required":["core.v1","ffi.v1"]},"modules":[{"name":"test.str_table","path":"main.s"}],"native_extensions":[{"name":"str_table","language":"c","sources":["table.c"]}]}

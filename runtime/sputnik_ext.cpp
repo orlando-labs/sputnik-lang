@@ -17,6 +17,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -316,6 +317,63 @@ SputnikValue sputnik_make_list(SputnikCtx *cx, const SputnikValue *items,
     values.push_back(cx->resolve(items[i]));
   }
   return cx->push(cx->host->stdlib_make_list(std::move(values)));
+}
+
+SputnikValue sputnik_make_str_table(SputnikCtx *cx, const SputnikStrView *fields,
+    size_t field_count, const size_t *row_ends, size_t row_count) {
+  if ((field_count && !fields) || (row_count && !row_ends) ||
+      (!row_count && field_count)) {
+    sputnik_fault(cx, "ArgumentError", "invalid string table buffers");
+    return nullptr;
+  }
+  size_t previous = 0;
+  for (size_t row = 0; row < row_count; ++row) {
+    if (row_ends[row] < previous || row_ends[row] > field_count) {
+      sputnik_fault(cx, "ArgumentError", "invalid string table row ends");
+      return nullptr;
+    }
+    previous = row_ends[row];
+  }
+  if (previous != field_count) {
+    sputnik_fault(cx, "ArgumentError", "string table fields are not covered");
+    return nullptr;
+  }
+  for (size_t field = 0; field < field_count; ++field) {
+    if (!fields[field].ptr && fields[field].len) {
+      sputnik_fault(cx, "ArgumentError", "invalid string table field");
+      return nullptr;
+    }
+  }
+  if (cx->direct_ops && cx->direct_ops->make_str_table)
+    return cx->direct_ops->make_str_table(cx->direct_state, fields, field_count, row_ends, row_count);
+  if (cx->direct_ops) {
+    std::vector<SputnikValue> rows, values;
+    rows.reserve(row_count); previous = 0;
+    for (size_t row = 0; row < row_count; ++row) {
+      values.clear(); values.reserve(row_ends[row] - previous);
+      for (; previous < row_ends[row]; ++previous)
+        values.push_back(sputnik_make_str(cx, fields[previous].ptr, fields[previous].len));
+      rows.push_back(sputnik_make_list(cx, values.data(), values.size()));
+    }
+    return sputnik_make_list(cx, rows.data(), rows.size());
+  }
+  return cx->push(cx->host->stdlib_make_str_table(fields, row_ends, row_count));
+}
+
+SputnikStatus sputnik_visit_rows(SputnikCtx *cx, SputnikValue rows,
+    SputnikValue keys, SputnikValue snapshot, SputnikValue block,
+    SputnikRowCursor *cursor, size_t *next) {
+  if (!cursor || !next) return sputnik_fault(cx, "ArgumentError", "missing row cursor");
+  if (cx->direct_ops) {
+    if (!cx->direct_ops->visit_rows) return sputnik_fault(cx, "NativeError", "row visitation unavailable");
+    return cx->direct_ops->visit_rows(cx->direct_state, rows, keys, snapshot, block, cursor, next);
+  }
+  auto result = cx->host->stdlib_visit_rows(cx->frame, cx->resolve(rows),
+      cx->resolve(keys), cx->resolve(snapshot), cx->resolve(block), cursor, next);
+  if (result.status == sputnik::runtime::StdlibBlockStatus::Returned) return SPUTNIK_OK;
+  if (result.status == sputnik::runtime::StdlibBlockStatus::Raised)
+    cx->host->stdlib_raise_exception(cx->frame, std::move(result.exception));
+  return SPUTNIK_ERR;
 }
 
 SputnikValue sputnik_make_handle(SputnikCtx *cx, const char *tag, void *ptr) {

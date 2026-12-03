@@ -253,6 +253,14 @@ public:
   // would be observable. The interpreter can then enter the ordinary frame.
   bool try_read_unwatched(Value *out) const;
   bool try_write_unwatched_integer(std::int64_t value);
+  struct IntegerUpdate {
+    RuntimeWatchCell *cell;
+    std::int64_t before, after;
+    bool write;
+  };
+  // Commit a speculative pure block only if every captured integer is still
+  // unobserved and unchanged. Locks are ordered, and no partial commit occurs.
+  static bool try_commit_integers(IntegerUpdate *updates, std::size_t count);
   RuntimeWatchWriteResult write(Value value);
   RuntimeWatchCellSnapshot snapshot() const;
   bool watched() const;

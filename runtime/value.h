@@ -515,6 +515,8 @@ struct Value {
   static Value symbol(std::uint32_t symbol_id);
   static Value string(std::uint32_t string_id);
   static Value heap_string(std::shared_ptr<RuntimeHeapStringValue> value);
+  static Value owned_string(std::string text);
+  const RuntimeHeapStringValue *heap_string_ptr() const noexcept;
   static Value class_object(std::uint32_t class_index);
   static Value closure(IntrusivePtr<ClosureValue> value);
   static Value instance(IntrusivePtr<InstanceValue> value);
@@ -733,7 +735,7 @@ enum class ValueTailKind : std::uint8_t {
 struct ValueTailBox {
   std::atomic<std::uint32_t> refcount{1};
   ValueTailKind kind;
-  // Fresh foreign handles share one allocation with their box. In that case
+  // Fresh foreign handles and owned strings share an allocation with their box.
   // ptr owns the box as well, and the final Value release must move ptr out
   // instead of deleting the embedded box directly.
   bool shared_owner = false;
@@ -759,6 +761,8 @@ struct Value {
   static Value symbol(std::uint32_t symbol_id);
   static Value string(std::uint32_t string_id);
   static Value heap_string(std::shared_ptr<RuntimeHeapStringValue> value);
+  static Value owned_string(std::string text);
+  const RuntimeHeapStringValue *heap_string_ptr() const noexcept;
   static Value class_object(std::uint32_t class_index);
   static Value closure(IntrusivePtr<ClosureValue> value);
   static Value instance(IntrusivePtr<InstanceValue> value);

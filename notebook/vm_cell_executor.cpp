@@ -375,6 +375,7 @@ NotebookVmCellExecutor::execute(const std::vector<KernelInput> &inputs,
   context.live_store = runtime::NotebookLiveScope::current();
   context.live_cell_id = consumer_cell_id_;
   context.project_inputs = project_inputs_;
+  context.project_directory = project_directory_;
   context.project_images = project_images_;
   context.project_audio_inputs = project_audio_inputs_;
   context.project_audio = project_audio_;

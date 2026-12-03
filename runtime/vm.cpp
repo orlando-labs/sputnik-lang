@@ -1,6 +1,7 @@
 #include "runtime/vm.h"
 #include "runtime/config_document.h"
 #include "bytecode/trivial_body.h"
+#include "bytecode/validated_constructor.h"
 #include "frontend/ast/expr.h"
 #include "runtime/sputnik_ext_runtime.h"
 #include "runtime/context.h"
@@ -621,6 +622,7 @@ public:
       : strings_(std::move(strings)), symbols_(std::move(symbols)) {
     for (std::uint32_t id = 0; id < strings_.size(); ++id) {
       string_ids_.emplace(strings_[id], id);
+      add_string_hint(strings_[id]);
     }
     for (std::uint32_t id = 0; id < symbols_.size(); ++id) {
       symbol_ids_.emplace(symbols_[id], id);
@@ -636,6 +638,7 @@ public:
     const std::uint32_t id = static_cast<std::uint32_t>(strings_.size());
     strings_.push_back(text);
     string_ids_.emplace(strings_.back(), id);
+    add_string_hint(text);
     return id;
   }
 
@@ -646,6 +649,11 @@ public:
       return std::nullopt;
     }
     return found->second;
+  }
+
+  template<class F> decltype(auto) with_string_ids(F &&consume) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return consume(string_ids_, string_length_hints_);
   }
 
   std::optional<std::string> string_text(std::uint32_t id) const {
@@ -693,7 +701,11 @@ public:
   }
 
 private:
+  void add_string_hint(const std::string &text) {
+    string_length_hints_[text.empty() ? 0 : static_cast<unsigned char>(text[0])] |= 1ULL << (text.size() & 63);
+  }
   mutable std::mutex mutex_;
+  std::array<std::uint64_t, 256> string_length_hints_{};
   std::vector<std::string> strings_;
   std::vector<std::string> symbols_;
   std::unordered_map<std::string, std::uint32_t> string_ids_;
@@ -988,8 +1000,151 @@ public:
   Value stdlib_make_list(std::vector<Value> items) override {
     return make_list_value(std::move(items));
   }
+  Value stdlib_make_str_table(const SputnikStrView *fields,
+      const std::size_t *ends, std::size_t count) override {
+    fold_string_index();
+    const auto build = [&](const auto *shared, const auto *hints) {
+      std::vector<Value> rows;
+      rows.reserve(count);
+      std::array<Value, 64> cached;
+      std::array<std::string_view, 64> previous{};
+      std::array<bool, 64> present{};
+      std::size_t first = 0;
+      for (std::size_t row = 0; row < count; ++row) {
+        std::vector<Value> values;
+        values.reserve(ends[row] - first);
+        std::size_t column = 0;
+        for (; first < ends[row]; ++first, ++column) {
+          const auto &field = fields[first];
+          const std::string_view view(field.ptr ? field.ptr : "", field.len);
+          const bool cacheable = column < cached.size() && field.len <= 64;
+          if (cacheable && present[column] && previous[column] == view) {
+            values.push_back(cached[column]);
+            continue;
+          }
+          std::string text(view);
+          Value value;
+          bool found = false;
+          const auto first_byte = text.empty() ? 0 : static_cast<unsigned char>(text[0]);
+          if (!shared && (string_length_hints_[first_byte] & (1ULL << (text.size() & 63)))) {
+            const auto local = string_index_.find(std::hash<std::string>{}(text));
+            if (local != string_index_.end()) {
+              for (const auto id : local->second) {
+                if (runtime_strings_[id] == text) {
+                  value = Value::string(id); found = true; break;
+                }
+              }
+            }
+          }
+          if (!found && shared) {
+            if ((*hints)[first_byte] & (1ULL << (text.size() & 63))) {
+              const auto entry = shared->find(text);
+              if (entry != shared->end()) {
+                value = Value::string(entry->second); found = true;
+                if (entry->second >= runtime_strings_.size()) {
+                  shared_string_id_cache_.emplace(text, entry->second);
+                  shared_string_text_cache_.emplace(entry->second, text);
+                }
+              }
+            }
+          }
+          if (!found) {
+            value = Value::owned_string(std::move(text));
+          }
+          values.push_back(value);
+          if (cacheable) {
+            present[column] = true; previous[column] = view; cached[column] = value;
+          }
+        }
+        rows.push_back(make_list_value(std::move(values)));
+      }
+      return make_list_value(std::move(rows));
+    };
+    // No user callbacks or name mutation while borrowing the locked pool.
+    if (shared_runtime_names_) return shared_runtime_names_->with_string_ids(
+        [&](const auto &names, const auto &hints) { return build(&names, &hints); });
+    return build(static_cast<const std::unordered_map<std::string, std::uint32_t> *>(nullptr),
+        static_cast<const std::array<std::uint64_t, 256> *>(nullptr));
+  }
   Value stdlib_make_tuple(std::vector<Value> items) override {
     return make_tuple_value(std::move(items));
+  }
+  StdlibBlockResult stdlib_visit_rows(const void *opaque, const Value &table,
+      const Value &keys, const Value &snapshot, const Value &block,
+      SputnikRowCursor *cursor, std::size_t *next) override {
+    const Frame &caller = *static_cast<const Frame *>(opaque);
+    StdlibBlockResult result;
+    if (!table.is_list() || (!keys.is_null() &&
+        (!keys.is_list() || !snapshot.is_list()))) {
+      raise_runtime_error(caller, "TypeError", "row visitation expects arrays");
+      return result;
+    }
+    if (!ensure_lifecycle_access(caller, table)) return result;
+    auto rows = table.as_list();
+    std::vector<MapEntry> shape;
+    std::vector<std::size_t> positions;
+    if (!keys.is_null()) {
+      if (!ensure_lifecycle_access(caller, keys) ||
+          !ensure_lifecycle_access(caller, snapshot)) return result;
+      const auto names = snapshot.as_list();
+      for (std::size_t i = 0; i < names->items.size(); ++i) {
+        const auto &key = names->items[i];
+        if (!key.is_string()) {
+          raise_runtime_error(caller, "TypeError", "row keys must be strings");
+          return result;
+        }
+        const auto id = canonical_map_key_id(key);
+        const auto found = std::find_if(shape.begin(), shape.end(),
+            [&](const auto &entry) { return entry.symbol_id == id; });
+        if (found != shape.end()) positions[found - shape.begin()] = i;
+        else {
+          auto entry = make_canonical_map_entry(key, Value::null(), false);
+          shape.push_back(std::move(entry)); positions.push_back(i);
+        }
+      }
+    }
+    // Keep an ordinary child VM boundary so raised callbacks are returned
+    // to the extension before the caller's rescue/ensure can destroy it.
+    BlockVmLease lease = acquire_block_vm();
+    Vm &nested = *lease.vm;
+    PreparedBlockCall prepared;
+    for (; *next < rows->items.size() && !cursor->stopped; ++*next) {
+      if (!keys.is_null() && (!value_equals(keys, snapshot) ||
+          !rows->items[*next].is_list() ||
+          rows->items[*next].as_list()->items.size() != snapshot.as_list()->items.size())) break;
+      Value row = rows->items[*next];
+      if (!keys.is_null()) {
+        if (!ensure_lifecycle_access(caller, row)) return result;
+        auto entries = shape;
+        const auto fields = row.as_list();
+        for (std::size_t i = 0; i < entries.size(); ++i)
+          entries[i].value = fields->items[positions[i]];
+        row = state_->heap.make_symbol_map_value(std::move(entries), false, false);
+      }
+      std::int64_t count;
+      if (!numeric_add_int64(cursor->rows_read, 1, numeric_policy_, &count)) {
+        raise_runtime_error(caller, "OverflowError", "row count overflow"); return result;
+      }
+      cursor->rows_read = count;
+      const auto value = nested.call_block_to_value(caller, block, &row, 1, &prepared);
+      if (!value) {
+        merge_runtime_names_from(nested);
+        if (nested.escaped_nonlocal_return_) {
+          const auto escaped = *nested.escaped_nonlocal_return_;
+          nonlocal_return_value(caller, escaped.target, escaped.value);
+        } else if (nested.escaped_throw_) {
+          const auto escaped = *nested.escaped_throw_;
+          throw_value(caller, escaped.tag, escaped.value, escaped.value_present);
+        } else if (nested.escaped_exception_) {
+          result.status = StdlibBlockStatus::Raised;
+          result.exception = *nested.escaped_exception_;
+        } else fault_ = nested.fault_;
+        return result;
+      }
+    }
+    merge_runtime_names_from(nested);
+    result.status = StdlibBlockStatus::Returned;
+    return result;
   }
   Value stdlib_make_object(std::vector<std::pair<std::string, Value>> entries,
                            bool strict) override {
@@ -2490,17 +2645,23 @@ private:
                        const Value *args,
                        const RuntimeRunCancellationCheckpoint &cancellation) {
     std::int64_t regs[kInlineIntegerRegs];
+    unsigned integers = 0;
     for (unsigned i = 0; i < quick.bound_params; ++i) {
-      if (!args[i].is_integer())
-        return std::nullopt;
-      regs[i] = args[i].as_integer();
+      // An unused parameter may contain any value. Only a read in the
+      // integer body needs the type guard; overwritten parameters are safe.
+      if (args[i].is_integer()) {
+        regs[i] = args[i].as_integer();
+        integers |= 1U << i;
+      }
     }
+    const auto integer = [&](unsigned r) { return (integers & (1U << r)) != 0; };
     for (std::size_t pc = 2U * quick.bound_params;
          pc < quick.instructions.size(); ++pc) {
       const auto &op = quick.instructions[pc];
       switch (op.quick_opcode) {
       case QuickOpcode::BareRead:
       case QuickOpcode::Move:
+        if (!integer(op.b)) return std::nullopt;
         regs[op.a] = regs[op.b];
         break;
       case QuickOpcode::LoadK:
@@ -2521,22 +2682,25 @@ private:
         break;
       }
       case QuickOpcode::SendIAdd:
+        if (!integer(op.b) || !integer(op.c)) return std::nullopt;
         if (!numeric_add_int64(regs[op.b], regs[op.c], numeric_policy_,
                                &regs[op.a]))
           return std::nullopt;
         break;
       case QuickOpcode::SendISub:
+        if (!integer(op.b) || !integer(op.c)) return std::nullopt;
         if (!numeric_sub_int64(regs[op.b], regs[op.c], numeric_policy_,
                                &regs[op.a]))
           return std::nullopt;
         break;
       case QuickOpcode::SendIMul:
+        if (!integer(op.b) || !integer(op.c)) return std::nullopt;
         if (!numeric_mul_int64(regs[op.b], regs[op.c], numeric_policy_,
                                &regs[op.a]))
           return std::nullopt;
         break;
       case QuickOpcode::StoreUpval: {
-        if (op.a >= closure.captures.size() ||
+        if (!integer(op.b) || op.a >= closure.captures.size() ||
             !closure.captures[op.a].is_watch_cell() || cancellation.requested())
           return std::nullopt;
         const auto cell = closure.captures[op.a].as_watch_cell();
@@ -2545,12 +2709,102 @@ private:
         return Value::integer(regs[op.b]);
       }
       case QuickOpcode::CloseUpvalues:
-        break;
+        continue;
       case QuickOpcode::Return:
-        if (cancellation.requested()) return std::nullopt;
+        if (!integer(op.a) || cancellation.requested()) return std::nullopt;
         return Value::integer(regs[op.a]);
       default:
         return std::nullopt;
+      }
+      integers |= 1U << op.a;
+    }
+    return std::nullopt;
+  }
+
+  // The adapter's two captures are compiler-owned snapshots. Guard the inner
+  std::optional<Value> inline_value_block(const QuickCode &quick,
+      const ClosureValue &closure, const Value *args,
+      const RuntimeRunCancellationCheckpoint &cancellation) {
+    std::array<Value, 64> regs;
+    for (unsigned i = 0; i < quick.bound_params; ++i) {
+      if (args[i].is_watch_cell()) return std::nullopt;
+      regs[i] = args[i];
+    }
+    std::array<RuntimeWatchCell::IntegerUpdate, 16> captures;
+    std::size_t capture_count = 0;
+    std::array<int, 16> capture_slots;
+    capture_slots.fill(-1);
+    const auto capture = [&](unsigned slot) -> int {
+      if (capture_slots[slot] >= 0) return capture_slots[slot];
+      if (slot >= closure.captures.size() || !closure.captures[slot].is_watch_cell()) return -1;
+      auto *cell = closure.captures[slot].as_watch_cell().get();
+      Value value;
+      if (!cell || !cell->try_read_unwatched(&value) || !value.is_integer()) return -1;
+      for (std::size_t i = 0; i < capture_count; ++i)
+        if (captures[i].cell == cell) return capture_slots[slot] = int(i);
+      capture_slots[slot] = int(capture_count);
+      captures[capture_count++] = {cell, value.as_integer(), value.as_integer(), false};
+      return capture_slots[slot];
+    };
+    for (std::size_t pc = 2U * quick.bound_params; pc < quick.instructions.size(); ++pc) {
+      const auto &op = quick.instructions[pc];
+      switch (op.quick_opcode) {
+      case QuickOpcode::Move: case QuickOpcode::BareRead: regs[op.a] = regs[op.b]; break;
+      case QuickOpcode::LoadK: {
+        const auto &k = module_.const_pool[op.b];
+        regs[op.a] = k.kind == ConstantKind::Integer ? Value::integer(k.int_value) : Value::string(k.ref_id);
+        break;
+      }
+      case QuickOpcode::LoadUpval: {
+        const int slot = capture(op.b); if (slot < 0) return std::nullopt;
+        regs[op.a] = Value::integer(captures[slot].after); break;
+      }
+      case QuickOpcode::StoreUpval: {
+        const int slot = capture(op.a);
+        if (slot < 0 || !regs[op.b].is_integer()) return std::nullopt;
+        captures[slot].after = regs[op.b].as_integer(); captures[slot].write = true; break;
+      }
+      case QuickOpcode::SendIAdd: case QuickOpcode::SendISub: case QuickOpcode::SendIMul: {
+        if (!regs[op.b].is_integer() || !regs[op.c].is_integer()) return std::nullopt;
+        const auto a = regs[op.b].as_integer(), b = regs[op.c].as_integer();
+        std::int64_t result;
+        bool ok = op.quick_opcode == QuickOpcode::SendIAdd ? numeric_add_int64(a,b,numeric_policy_,&result) :
+            op.quick_opcode == QuickOpcode::SendISub ? numeric_sub_int64(a,b,numeric_policy_,&result) : numeric_mul_int64(a,b,numeric_policy_,&result);
+        if (!ok) return std::nullopt;
+        regs[op.a] = Value::integer(result); break;
+      }
+      case QuickOpcode::SendSeqIndex: {
+        const auto &source = regs[op.b], &key = regs[op.c];
+        const auto *header = heap_header_from_value(source);
+        if (!header || lifecycle_access_error_name(*header)) return std::nullopt;
+        if (source.is_list() && key.is_integer()) {
+          const auto *list = reinterpret_cast<const ListValue *>(header);
+          const auto index = key.as_integer();
+          if (index < -static_cast<std::int64_t>(list->items.size()) || index >= static_cast<std::int64_t>(list->items.size())) return std::nullopt;
+          regs[op.a] = list->items[index < 0 ? list->items.size() + index : index];
+        } else if (source.is_map() && key.is_string()) {
+          const auto *map = reinterpret_cast<const MapValue *>(header);
+          if (map->strict) return std::nullopt;
+          const auto *entry = map_value_find_entry(*map, key, map_lookup_key_id(key));
+          if (!entry) return std::nullopt;
+          regs[op.a] = entry->value;
+        } else return std::nullopt;
+        if (regs[op.a].is_watch_cell()) return std::nullopt;
+        break;
+      }
+      case QuickOpcode::SendLength: {
+        if (!regs[op.b].is_string()) return std::nullopt;
+        const auto *text = string_text_ref_from_value(regs[op.b]);
+        if (!text) return std::nullopt;
+        std::int64_t length = 0;
+        for (unsigned char c : *text) length += (c & 0xc0) != 0x80;
+        regs[op.a] = Value::integer(length); break;
+      }
+      case QuickOpcode::CloseUpvalues: break;
+      case QuickOpcode::Return:
+        if (cancellation.requested() || !RuntimeWatchCell::try_commit_integers(captures.data(), capture_count)) return std::nullopt;
+        return regs[op.a];
+      default: return std::nullopt;
       }
     }
     return std::nullopt;
@@ -2675,6 +2929,8 @@ private:
                 inline_integer_block(*quick, *closure, args, cancellation))
           return value;
       }
+      if (quick->inline_value_body && entry_pc == 2U * quick->bound_params)
+        if (auto value = inline_value_block(*quick, *closure, args, cancellation)) return value;
       if (!quick->forward_arg_regs.empty() &&
           quick->forward_arg_regs.size() == arg_count &&
           entry_pc == 2U * quick->bound_params) {
@@ -2797,8 +3053,8 @@ private:
 
     const bool returned_normally =
         fault_ == std::nullopt && result.has_value() &&
-        frames_.size() == caller_depth && caller_depth != 0U &&
-        &frames_.back() == caller_frame;
+        frames_.size() == caller_depth &&
+        (caller_depth == 0U || &frames_.back() == caller_frame);
     if (!returned_normally) {
       return std::nullopt;
     }
@@ -5101,6 +5357,46 @@ private:
 
   static constexpr unsigned kInlineIntegerRegs = 16;
 
+  static bool is_inline_value_body(const BcModule &module, const BcCode &code,
+      const QuickCode &quick) {
+    if (code.flags || !code.handler_table.empty() || code.reg_count > 64 ||
+        code.capture_layout.size() > 16 || quick.instructions.size() > 96 ||
+        quick.instructions.empty()) return false;
+    std::uint64_t defined = quick.bound_params == 64 ? ~0ULL : (1ULL << quick.bound_params) - 1;
+    const auto ready = [&](unsigned r) { return r < code.reg_count && (defined & (1ULL << r)); };
+    bool indexed = false;
+    for (std::size_t pc = 2U * quick.bound_params; pc < quick.instructions.size(); ++pc) {
+      const auto &op = quick.instructions[pc];
+      switch (op.quick_opcode) {
+      case QuickOpcode::Move: case QuickOpcode::BareRead:
+        if (!ready(op.b)) return false; break;
+      case QuickOpcode::LoadK:
+        if (op.b >= module.const_pool.size() ||
+            (module.const_pool[op.b].kind != ConstantKind::Integer && module.const_pool[op.b].kind != ConstantKind::StringRef)) return false;
+        break;
+      case QuickOpcode::LoadUpval:
+        if (op.b >= code.capture_layout.size()) return false; break;
+      case QuickOpcode::StoreUpval:
+        if (op.a >= code.capture_layout.size() || !ready(op.b)) return false;
+        continue;
+      case QuickOpcode::SendSeqIndex:
+        indexed = true;
+        [[fallthrough]];
+      case QuickOpcode::SendIAdd: case QuickOpcode::SendISub: case QuickOpcode::SendIMul:
+        if (!ready(op.b) || !ready(op.c)) return false; break;
+      case QuickOpcode::SendLength:
+        if (!ready(op.b)) return false; break;
+      case QuickOpcode::CloseUpvalues: continue;
+      case QuickOpcode::Return:
+        return indexed && pc + 1 == quick.instructions.size() && ready(op.a);
+      default: return false;
+      }
+      if (op.a >= code.reg_count) return false;
+      defined |= 1ULL << op.a;
+    }
+    return false;
+  }
+
   // Prove initialization and bounds once. All instructions before the
   // optional final capture store are side-effect-free for integer operands.
   // Any failed type, watch or overflow guard can restart in the interpreter.
@@ -5215,6 +5511,7 @@ private:
         ++quick.bound_params;
       }
       quick.inline_integer_body = is_inline_integer_body(module, code, quick);
+      quick.inline_value_body = !quick.inline_integer_body && is_inline_value_body(module, code, quick);
       if (!quick.inline_integer_body)
         quick.forward_arg_regs = forward_block_args(code, quick);
       quick.indexed_adapter = is_indexed_adapter(module, code, quick);
@@ -6510,6 +6807,36 @@ private:
 
     if (!ensure_closure_arity(frame, *code, pos_count)) {
       return FastCallStatus::Faulted;
+    }
+    const auto &cancellation = current_runtime_run_cancel_checkpoint();
+    if (!state_->step_budget_enabled && !run_cancellation_unwinding_ &&
+        !cancellation.requested() && code->kind == CodeKind::Block) {
+      const auto &quick = quick_code_for(*code);
+      if (quick.inline_integer_body && pos_count >= quick.bound_params) {
+        Value values[kMaxFastCallArgs];
+        bool plain = true;
+        for (std::uint32_t i = 0; i < quick.bound_params; ++i) {
+          values[i] = args[i].int_valid ? Value::integer(args[i].int_value) : args[i].value;
+          if (values[i].is_watch_cell()) { plain = false; break; }
+        }
+        if (plain) {
+          if (auto result = inline_integer_block(quick, *closure, values, cancellation)) {
+            if (!write_reg_fast_plain(frame, dst, std::move(*result)))
+              return FastCallStatus::Faulted;
+            ++frame.pc;
+            return FastCallStatus::Matched;
+          }
+        }
+      }
+      if (quick.inline_value_body && pos_count >= quick.bound_params) {
+        Value values[kMaxFastCallArgs];
+        for (std::uint32_t i = 0; i < quick.bound_params; ++i)
+          values[i] = args[i].int_valid ? Value::integer(args[i].int_value) : args[i].value;
+        if (auto result = inline_value_block(quick, *closure, values, cancellation)) {
+          if (!write_reg_fast_plain(frame, dst, std::move(*result))) return FastCallStatus::Faulted;
+          ++frame.pc; return FastCallStatus::Matched;
+        }
+      }
     }
     if (!state_->step_budget_enabled && code->instructions.size() <= 5U &&
         closure->captures.empty()) {
@@ -10870,6 +11197,7 @@ private:
     for (std::size_t i = string_index_folded_; i < runtime_strings_.size();
          ++i) {
       const std::string &text = runtime_strings_[i];
+      string_length_hints_[text.empty() ? 0 : static_cast<unsigned char>(text[0])] |= 1ULL << (text.size() & 63);
       const std::size_t hash = std::hash<std::string>{}(text);
       std::vector<std::uint32_t> &bucket = string_index_[hash];
       bool duplicate = false;
@@ -10921,8 +11249,7 @@ private:
       return nullptr;
     }
     if (value.is_heap_string()) {
-      const std::shared_ptr<RuntimeHeapStringValue> owned =
-          value.as_heap_string();
+      const auto *owned = value.heap_string_ptr();
       return owned == nullptr ? nullptr : &owned->text;
     }
     const std::uint32_t string_id = value.as_string().string_id;
@@ -12100,6 +12427,13 @@ private:
     if (shape == nullptr || shape->dead) {
       return;
     }
+    const auto *existing = ivar_cache_entry(frame, site_id);
+    if (existing != nullptr && existing->valid &&
+        existing->receiver_class_index == instance.class_index &&
+        existing->symbol_id == symbol_id && existing->shape == shape &&
+        existing->slot_index == slot_index) {
+      return;
+    }
     IvarCacheEntry entry;
     entry.valid = true;
     entry.receiver_class_index = instance.class_index;
@@ -12260,12 +12594,49 @@ private:
     return imported_slot->second;
   }
 
+  struct IvarTransitionEntry {
+    std::shared_ptr<const ShapeDescriptor> source;
+    std::shared_ptr<const ShapeDescriptor> target;
+    std::uint32_t class_index = 0;
+    std::uint32_t symbol_id = 0;
+    std::uint32_t slot = 0;
+    std::string name;
+  };
+  std::unordered_map<std::uint64_t, IvarTransitionEntry> ivar_transition_cache_;
+  std::uint64_t ivar_transition_epoch_ = 0;
+
   bool store_instance_ivar(const Frame &frame,
                            const IntrusivePtr<InstanceValue> &instance,
                            const std::string &name, Value value,
                            std::uint32_t symbol_id, std::uint32_t site_id) {
     if (!ensure_instance_layout(frame, instance)) {
       return false;
+    }
+    if (ivar_transition_epoch_ != state_->world_epoch) {
+      ivar_transition_cache_.clear();
+      ivar_transition_epoch_ = state_->world_epoch;
+    }
+    const auto source_shape = instance->header.shape;
+    const auto key = inline_cache_key(frame, site_id);
+    const auto transition = ivar_transition_cache_.find(key);
+    if (instance->watch_state == nullptr && source_shape != nullptr && !source_shape->dead &&
+        transition != ivar_transition_cache_.end()) {
+      const auto &entry = transition->second;
+      if (entry.source == source_shape && entry.target != nullptr && !entry.target->dead &&
+          entry.class_index == instance->class_index && entry.symbol_id == symbol_id &&
+          entry.name == name && entry.slot < entry.target->slot_names.size()) {
+        // Same immutable shape transition as the slow path, with the ordinary
+        // write barrier and legacy-map mirror intact. Watched/lifecycle/stale
+        // cases continue through the sole semantic fallback below.
+        if (!apply_write_barrier(frame, Value::instance(instance), value)) return false;
+        instance->ivar_storage.resize(entry.target->slot_names.size(), Value::null());
+        instance->header.shape = entry.target;
+        instance->ivar_storage[entry.slot] = value;
+        instance->ivars[name] = std::move(value);
+        instance->ivar_shape_version = entry.target->shape_version;
+        update_ivar_cache(frame, site_id, *instance, symbol_id, entry.slot);
+        return true;
+      }
     }
     const Value old_value = instance_ivar_value_or_null(instance, name);
     if (!store_instance_ivar_slow(frame, instance, name, std::move(value))) {
@@ -12277,6 +12648,11 @@ private:
       return false;
     }
     update_ivar_cache(frame, site_id, *instance, symbol_id, slot->second);
+    if (instance->watch_state == nullptr && source_shape != instance->header.shape &&
+        source_shape != nullptr && !source_shape->dead && !instance->header.shape->dead) {
+      ivar_transition_cache_[key] = {source_shape, instance->header.shape,
+                                    instance->class_index, symbol_id, slot->second, name};
+    }
     record_watch_ivar_write(instance, name, old_value,
                             instance_ivar_value_or_null(instance, name));
     return true;
@@ -14204,6 +14580,54 @@ private:
     return complete_invoke_result(caller, caller_result_reg, std::move(value));
   }
 
+  std::unordered_map<std::uint32_t, std::optional<bytecode::ValidatedHandleConstructor>> validated_constructor_cache_;
+  std::uint64_t validated_constructor_epoch_ = 0;
+
+  FastSendStatus try_validated_handle_constructor(Frame &caller, const bytecode::BcMethod &method,
+      const BcCode &code, const Value &input, const Value &self,
+      std::optional<std::uint32_t> result_reg) {
+    if (state_->step_budget_enabled || !input.is_foreign_handle() || !self.is_instance_object() ||
+        !method.type_hook_ids.empty() || !method.default_thunk_ids.empty() || !method.auto_assign_desc.empty() ||
+        !std::all_of(method.params.begin(), method.params.end(), [](const auto &p) { return p.flags == 0; }))
+      return FastSendStatus::NotHandled;
+    const auto instance = self.as_instance_object();
+    if (instance == nullptr || instance->watch_state != nullptr ||
+        lifecycle_access_error_name(instance->header).has_value()) return FastSendStatus::NotHandled;
+    if (validated_constructor_epoch_ != state_->world_epoch) {
+      validated_constructor_cache_.clear(); validated_constructor_epoch_ = state_->world_epoch;
+    }
+    auto found = validated_constructor_cache_.find(code.code_id);
+    if (found == validated_constructor_cache_.end())
+      found = validated_constructor_cache_.emplace(code.code_id,
+        bytecode::validated_handle_constructor(module_, code)).first;
+    if (!found->second.has_value()) return FastSendStatus::NotHandled;
+    const auto &body = *found->second;
+    Frame boundary; boundary.code = &code; boundary.self = self; boundary.pc = 3;
+    const auto function = lookup_constant(boundary, body.function_constant);
+    if (fault_.has_value()) return FastSendStatus::Faulted;
+    if (!function.is_closure()) return FastSendStatus::NotHandled;
+    if (!ensure_lifecycle_access(boundary, function)) return FastSendStatus::Faulted;
+    const auto closure = function.as_closure();
+    if (closure == nullptr || code_needs_param_shaping(closure->code_id)) return FastSendStatus::NotHandled;
+    const auto *callee_method = find_method_by_entry_code(closure->code_id);
+    if (callee_method == nullptr || !callee_method->type_hook_ids.empty() ||
+        !callee_method->default_thunk_ids.empty() || !callee_method->auto_assign_desc.empty())
+      return FastSendStatus::NotHandled;
+    const auto *binding = dispatch_registry().native_package_code_binding(closure->code_id);
+    if (binding == nullptr || binding->method) return FastSendStatus::NotHandled;
+    const auto *thunk = dispatch_registry().native_package_thunk_descriptor(binding->logical);
+    if (thunk == nullptr || thunk->fn == nullptr || thunk->leaf == nullptr ||
+        thunk->leaf->signature != SPUTNIK_LEAF_EXISTING_HANDLE) return FastSendStatus::NotHandled;
+    auto checked = sputnik_ext_try_existing_handle(thunk->leaf, input);
+    if (!checked.has_value() || checked->is_null()) return FastSendStatus::NotHandled;
+    const auto name = selector_text_from_symbol(body.field_symbol);
+    if (!name.has_value()) return FastSendStatus::NotHandled;
+    boundary.pc = body.store_pc;
+    if (!store_instance_ivar(boundary, instance, *name, std::move(*checked), body.field_symbol, body.field_site))
+      return FastSendStatus::Faulted;
+    return complete_constructor(caller, self, result_reg) ? FastSendStatus::Matched : FastSendStatus::Faulted;
+  }
+
   FastSendStatus invoke_simple_method_from_args(
       Frame &caller, const bytecode::BcMethod &method, const BcCode &code,
       const Value *pos_args, std::size_t pos_count, Value &self, Value &block,
@@ -14227,6 +14651,11 @@ private:
         }
       }
       if (param_count.has_value() && pos_count == *param_count) {
+        if (after_init_pending && return_override.has_value() && pos_count == 1 &&
+            block.is_null() && no_suspend_label.empty()) {
+          const auto validated = try_validated_handle_constructor(caller, method, code, pos_args[0], self, caller_result_reg);
+          if (validated != FastSendStatus::NotHandled) return validated;
+        }
         if (!state_->step_budget_enabled && after_init_pending &&
             return_override.has_value() && self.is_instance_object() &&
             code.instructions.size() <= 5U && block.is_null() &&
@@ -15072,6 +15501,14 @@ private:
         escaped_nonlocal_return_ = *pending_nonlocal_return;
         fault_ = make_fault(completed_frame, "LocalJumpError",
                             "non-local return target is outside this VM");
+      } else if (direct_return_sink != nullptr) {
+        *direct_return_sink = std::move(value);
+        if (direct_return_frame_sink != nullptr &&
+            !completed_frame.owns_nonlocal_return_target) {
+          reset_frame_for_direct_block_reuse(completed_frame);
+          *direct_return_frame_sink = std::move(completed_owner);
+          return;
+        }
       } else {
         final_value_ = std::move(value);
       }
@@ -31703,9 +32140,8 @@ private:
     }
 
     if (opcode == QuickOpcode::SendLength && receiver.is_string()) {
-      const std::optional<std::string> text =
-          string_text_from_value(receiver);
-      if (!text.has_value()) {
+      const std::string *text = string_text_ref_from_value(receiver);
+      if (text == nullptr) {
         set_fault(frame, "VMError", "string ref is invalid");
         return FastSendStatus::Faulted;
       }
@@ -35893,6 +36329,7 @@ private:
   // Does not yet bound table growth (Layer-2b); ids and dedup semantics remain
   // unchanged.
   std::unordered_map<std::size_t, std::vector<std::uint32_t>> string_index_;
+  std::array<std::uint64_t, 256> string_length_hints_{};
   std::size_t string_index_folded_ = 0;
   std::unordered_map<std::string, std::uint32_t> symbol_index_;
   std::size_t symbol_index_folded_ = 0;

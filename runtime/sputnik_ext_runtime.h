@@ -153,6 +153,10 @@ struct SputnikExtDirectOps {
   int64_t (*block_required_args)(void *, SputnikValue) = nullptr;
   SputnikStatus (*call_ruby_block)(void *, SputnikValue, const SputnikValue *,
                                  std::size_t, SputnikValue *) = nullptr;
+  SputnikValue (*make_str_table)(void *, const SputnikStrView *, std::size_t,
+                                const std::size_t *, std::size_t) = nullptr;
+  SputnikStatus (*visit_rows)(void *, SputnikValue, SputnikValue, SputnikValue,
+      SputnikValue, SputnikRowCursor *, std::size_t *) = nullptr;
 };
 
 struct SputnikExtDirectCallOutcome {

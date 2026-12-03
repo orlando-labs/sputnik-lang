@@ -17,8 +17,17 @@ stage="$output/$name"
 mkdir -p "$stage/bin" "$stage/libexec/bin" "$stage/libexec/lib" "$stage/licenses"
 list=$(mktemp)
 trap 'rm -f "$list"' EXIT
-git -C "$root" ls-files -z --cached --others --exclude-standard > "$list"
+if git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+  git -C "$root" ls-files -z --cached --others --exclude-standard > "$list"
+  revision=$(git -C "$root" rev-parse HEAD)
+else
+  # A container source snapshot has no Git metadata. Its operator supplies
+  # the frozen revision; its per-file hashes remain in SOURCE-MANIFEST.json.
+  revision=${SPUTNIK_RELEASE_REVISION:?source snapshot requires its frozen revision}
+  (cd "$root" && find . -path ./build -prune -o -path ./.build -prune -o -type f -print0) > "$list"
+fi
 while IFS= read -r -d '' relative; do
+  relative=${relative#./}
   case "$relative" in
     buildsys/*|bytecode/*|frontend/*|frozen/*|mk/*|notebook/*|optimizer/*|package/*|packages/*|profile/*|runtime/*|spec/*|third_party/*|tools/*|Makefile|LICENSE*) ;;
     *) continue ;;
@@ -27,7 +36,7 @@ while IFS= read -r -d '' relative; do
   mkdir -p "$stage/$(dirname "$relative")"
   cp -p "$root/$relative" "$stage/$relative"
 done < "$list"
-git -C "$root" rev-parse HEAD > "$stage/release-revision.txt"
+printf '%s\n' "$revision" > "$stage/release-revision.txt"
 printf '%s\n' "$version" > "$stage/release-version.txt"
 for certificate in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt; do
   if [[ -f "$certificate" ]]; then cp "$certificate" "$stage/ca-certificates.crt"; break; fi

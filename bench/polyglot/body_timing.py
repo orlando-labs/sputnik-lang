@@ -8,8 +8,8 @@ from pathlib import Path
 
 
 def prepare(root: Path, build: Path, workload, iterations: int) -> dict:
-    if workload.name not in ("arithmetic", "json-full-api"):
-        raise ValueError("body timing is supported for arithmetic and json-full-api")
+    if workload.name not in ("arithmetic", "calls-collections", "json-full-api"):
+        raise ValueError("body timing is supported for arithmetic, calls-collections and json-full-api")
     out = build / "body-sources"
     out.mkdir(parents=True, exist_ok=True)
     full = workload.name == "json-full-api"

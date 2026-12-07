@@ -40,6 +40,19 @@ SputnikStatus table_make(SputnikCtx *cx, const SputnikValue *args, size_t argc, 
     memset(first,'x',3);free(values);free(offsets);
   } else if(mode==7){
     const size_t bad[]={5};*out=sputnik_make_str_table(cx,fields,4,bad,1);
+  } else if (mode == 8) {
+    enum { rows = 101, width = 48 };
+    char input[rows][width];
+    SputnikStrView distinct[rows];
+    size_t offsets[rows];
+    for (size_t i = 0; i < rows; ++i) {
+      memset(input[i], 'a' + (int)(i % 26), width);
+      input[i][1] = '\0';
+      distinct[i] = (SputnikStrView){input[i], width};
+      offsets[i] = i + 1;
+    }
+    *out = sputnik_make_str_table(cx, distinct, rows, offsets, rows);
+    memset(input, '?', sizeof(input));
   } else return sputnik_fault(cx,"ArgumentError","invalid mode");
   return *out ? SPUTNIK_OK : SPUTNIK_ERR;
 }

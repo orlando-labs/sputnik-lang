@@ -785,6 +785,17 @@ void map_value_upsert_entry(MapValue *map, MapEntry entry) {
 std::optional<std::vector<MapEntry>>
 normalize_map_entries(std::vector<MapEntry> entries, bool strict,
                       CollectionKeyError *error) {
+  // Unique named keys are already immutable and canonical. Small JSON
+  // objects and named map literals can transfer their vector unchanged.
+  if (!strict && entries.size() <= kMapInlineNameIndexCapacity) {
+    bool unique_names = true;
+    for (std::size_t i = 0; i < entries.size() && unique_names; ++i) {
+      unique_names = map_key_is_nameable(entries[i].key);
+      for (std::size_t j = 0; j < i; ++j)
+        if (entries[i].symbol_id == entries[j].symbol_id) unique_names = false;
+    }
+    if (unique_names) return entries;
+  }
   std::vector<MapEntry> normalized;
   normalized.reserve(entries.size());
   for (MapEntry &entry : entries) {

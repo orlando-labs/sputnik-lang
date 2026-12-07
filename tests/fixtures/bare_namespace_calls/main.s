@@ -94,4 +94,42 @@ try:
 rescue ArgumentError:
   rejected = true
 raise ValueError("bare required function accepted") unless rejected
+# Exercise the same call site with integers, a closure, and strings.
+def add_values(lhs, rhs): lhs + rhs
+def element(items, index): items[index]
+def sum_heads(rows):
+  i = 0
+  total = 0
+  while i < rows.count():
+    head = element(rows[i], 0)
+    total = add_values(total, head)
+    i = i + 1
+  total
+
+raise ValueError("numeric call chain") unless sum_heads([[2], [5]]) == 7
+calls_before = local_calls.count()
+raise ValueError("callable list item") unless sum_heads([[2], [(&local_answer)]]) == 44
+raise ValueError("callable ran twice") unless local_calls.count() == calls_before + 1
+raise ValueError("dynamic addition") unless add_values("A", "B") == "AB"
+raise ValueError("negative index") unless element([3, 9], -1) == 9
+rejected = false
+try:
+  sum_heads([[2], []])
+rescue IndexError:
+  rejected = true
+raise ValueError("missing list item") unless rejected
+rejected = false
+try:
+  add_values(9223372036854775807, 1)
+rescue OverflowError:
+  rejected = true
+raise ValueError("overflow in specialized call") unless rejected
+
+# A captured function can be replaced between two calls at the same site.
+def transform(value): value + 1
+def apply_step(value): transform(value) + 1
+def double_value(value): value * 2
+raise ValueError("initial lexical callee") unless apply_step(6) == 8
+transform = &double_value
+raise ValueError("rebound lexical callee") unless apply_step(6) == 13
 print "PASS bare namespace calls, references, defaults, blocks, classes and shadowing"

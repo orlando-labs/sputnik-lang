@@ -22,6 +22,36 @@ def run(*command, timeout=60):
 
 
 programs = {
+    "translated_exception": '''class Translated < Exception:
+  attr message
+  attr source
+  def init(@message as Str, @source: null)
+
+class Pool:
+  def reject(code: 7):
+    raise ValueError("busy#{code}")
+  def checkout(events):
+    try:
+      reject(code: 9)
+    rescue ValueError |original|:
+      raise Translated(original.message, source: original)
+    ensure:
+      events.push!(1)
+
+def forward(pool, events):
+  pool.checkout(events)
+
+events = []
+ok = try:
+  forward(Pool(), events)
+  false
+rescue Translated |error|:
+  error.message == "busy9" and error.source.message == "busy9"
+ensure:
+  events.push!(2)
+raise ValueError("translated exception") unless ok and events == [1, 2]
+42
+''',
     "iterator_catch": (root / "corpus/run/block_nonlocal_exit/source.s").read_text() + "\nprobe()\n",
     "effect_before_catch": '''print "before"
 value = catch(:done):
@@ -118,6 +148,12 @@ result
 ''',
     "uncaught_threaded_boundary": "catch :worker:\n  [1].threaded(1).map: throw :worker, 1\n",
     "uncaught": "throw :missing, 1\n",
+    "uncaught_raise": '''def reject():
+  raise ValueError("pool busy")
+def checkout():
+  reject()
+checkout()
+''',
     "uncaught_deep": '''def deep():
   throw "missing", 1
 def forward():
@@ -160,6 +196,9 @@ with tempfile.TemporaryDirectory(prefix="sputnik-native-throw-") as temporary:
             assert native.returncode == 0 and native.stdout == "before\n2\n42\n", native
         elif name == "iterator_catch":
             assert native.returncode == 0 and "40:caught:[1, 99, 3]" in native.stdout, native
+        elif name == "uncaught_raise":
+            assert native.returncode != 0 and "ValueError: pool busy" in native.stderr, native
+            assert native.stderr.count("  at c") >= 3, native.stderr
         elif name.startswith("uncaught"):
             assert native.returncode != 0 and "UncaughtThrowError" in native.stderr, native
         else:

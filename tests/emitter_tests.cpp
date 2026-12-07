@@ -1,5 +1,6 @@
 #include "bytecode/emitter.h"
 #include "bytecode/format.h"
+#include "bytecode/numeric_body.h"
 #include "bytecode/trivial_body.h"
 #include "frontend/binder/binder.h"
 #include "frontend/hir/hir.h"
@@ -1177,6 +1178,30 @@ void test_unknown_integer_send_stays_dynamic() {
          "unknown parameter addition does not emit IADD");
 }
 
+void test_numeric_body_guards() {
+  using namespace sputnik::bytecode;
+  const auto module = emit_ok("def at(items, index): items[index]\n"
+                              "def plus_one(row): at(row, 0) + 1\n"
+                              "def append(row): row.push!(1)\n").module;
+  for (const auto &method : module.methods) {
+    const auto *code = code_by_id(module, method.entry_code_id);
+    expect(code != nullptr, "method has bytecode");
+    const auto body = numeric_body(module, *code);
+    const auto &name = module.symbols[method.selector_sym_id];
+    if (name == "plus_one") {
+      expect(body && body->argc == 1 && body->kinds[0] == NumericBody::List &&
+                 body->guards.size() == 1,
+             "list indexing through a lexical function requires a callee guard");
+      auto malformed = *code;
+      malformed.call_site_table.front().flags = kCallSiteFlagPropertyAssignment;
+      expect(!numeric_body(module, malformed),
+             "unsupported dispatch flags require the ordinary body");
+    } else if (name == "append") {
+      expect(!body, "a mutating method cannot be replayed");
+    }
+  }
+}
+
 void test_trivial_forwarding_summary_round_trip() {
   const auto emitted = emit_ok("class Wrapper:\n"
                                "  def value(): @core.value\n"
@@ -1350,6 +1375,7 @@ int main() {
   test_throw_catch_emission();
   test_integer_specialized_send_emission();
   test_unknown_integer_send_stays_dynamic();
+  test_numeric_body_guards();
   test_trivial_forwarding_summary_round_trip();
   std::cout << "emitter_tests: ok\n";
   return 0;

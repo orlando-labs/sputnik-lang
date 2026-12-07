@@ -1,6 +1,7 @@
 #include "runtime/vm.h"
 #include "runtime/config_document.h"
 #include "bytecode/trivial_body.h"
+#include "bytecode/numeric_body.h"
 #include "bytecode/validated_constructor.h"
 #include "frontend/ast/expr.h"
 #include "runtime/sputnik_ext_runtime.h"
@@ -548,15 +549,6 @@ enum class FastSendStatus { Matched, NotHandled, Faulted };
 
 enum class FastCallStatus { Matched, NotHandled, Faulted };
 
-enum class DirectClosureKind : std::uint8_t {
-  None,
-  SequenceIndex,
-  LaneIndex,
-  WrapSubtract,
-  MixLinearWrap,
-  ScoreRow,
-};
-
 struct BoundMethodArg {
   bool present = false;
   Value value = Value::null();
@@ -1006,9 +998,8 @@ public:
     const auto build = [&](const auto *shared, const auto *hints) {
       std::vector<Value> rows;
       rows.reserve(count);
-      std::array<Value, 64> cached;
+      std::array<const Value *, 64> cached{};
       std::array<std::string_view, 64> previous{};
-      std::array<bool, 64> present{};
       std::size_t first = 0;
       for (std::size_t row = 0; row < count; ++row) {
         std::vector<Value> values;
@@ -1018,8 +1009,8 @@ public:
           const auto &field = fields[first];
           const std::string_view view(field.ptr ? field.ptr : "", field.len);
           const bool cacheable = column < cached.size() && field.len <= 64;
-          if (cacheable && present[column] && previous[column] == view) {
-            values.push_back(cached[column]);
+          if (cacheable && cached[column] && previous[column] == view) {
+            values.push_back(*cached[column]);
             continue;
           }
           std::string text(view);
@@ -1051,9 +1042,11 @@ public:
           if (!found) {
             value = Value::owned_string(std::move(text));
           }
-          values.push_back(value);
+          values.push_back(std::move(value));
           if (cacheable) {
-            present[column] = true; previous[column] = view; cached[column] = value;
+            // Row storage is reserved once and moved into the owning list.
+            previous[column] = view;
+            cached[column] = &values.back();
           }
         }
         rows.push_back(make_list_value(std::move(values)));
@@ -1146,21 +1139,33 @@ public:
     result.status = StdlibBlockStatus::Returned;
     return result;
   }
+  struct ObjectKey {
+    std::string text;
+    Value key;
+    std::uint32_t symbol;
+  };
+  std::vector<ObjectKey> object_keys_;
   Value stdlib_make_object(std::vector<std::pair<std::string, Value>> entries,
                            bool strict) override {
     std::vector<MapEntry> map_entries;
     map_entries.reserve(entries.size());
+    const bool cache_names = !strict && entries.size() <= kMapInlineNameIndexCapacity;
     for (auto &[key, val] : entries) {
-      // Keys are stored as Str; the ordinary-map wrapper interns a canonical
-      // identity so the result is name-indifferent, while a strict map keeps
-      // the Str keys exact. Do both table lookups from the source key while it
-      // is still available, instead of reconstructing the text from the string
-      // table during map canonicalization.
       MapEntry entry;
-      if (!strict) {
-        entry.symbol_id = intern_runtime_symbol(key);
+      const std::size_t column = map_entries.size();
+      if (cache_names && column < object_keys_.size() &&
+          object_keys_[column].text == key) {
+        entry.symbol_id = object_keys_[column].symbol;
+        entry.key = object_keys_[column].key;
+      } else {
+        if (!strict) entry.symbol_id = intern_runtime_symbol(key);
+        entry.key = runtime_string_value(key);
+        if (cache_names && key.size() <= 64 && column <= object_keys_.size()) {
+          ObjectKey name{std::move(key), entry.key, entry.symbol_id};
+          if (column == object_keys_.size()) object_keys_.push_back(std::move(name));
+          else object_keys_[column] = std::move(name);
+        }
       }
-      entry.key = string_value_from_text(std::move(key));
       entry.value = std::move(val);
       map_entries.push_back(std::move(entry));
     }
@@ -2721,10 +2726,138 @@ private:
     return std::nullopt;
   }
 
-  // The adapter's two captures are compiler-owned snapshots. Guard the inner
+  std::optional<Value>
+  inline_row_block(const bytecode::RowBlock &body, const ClosureValue &closure,
+                   const Value &row,
+                   const RuntimeRunCancellationCheckpoint &cancel) {
+    using R = bytecode::RowBlock;
+    if (state_->step_budget_enabled || run_cancellation_unwinding_ ||
+        numeric_policy_.bits != 64 || numeric_policy_.min >= 0 ||
+        cancel.requested() || closure.captures.size() != body.outputs.size())
+      return std::nullopt;
+    const auto *header = heap_header_from_value(row);
+    if (!header || lifecycle_access_error_name(*header))
+      return std::nullopt;
+    const MapValue *map = nullptr;
+    const ListValue *list = nullptr;
+    if (body.map) {
+      if (!row.is_map())
+        return std::nullopt;
+      map = reinterpret_cast<const MapValue *>(header);
+      if (map->strict)
+        return std::nullopt;
+    } else {
+      if (!row.is_list())
+        return std::nullopt;
+      list = reinterpret_cast<const ListValue *>(header);
+    }
+
+    std::int64_t numbers[R::max_steps];
+    const std::string *texts[R::max_steps];
+    std::string scratch[R::max_strings];
+    RuntimeWatchCell::IntegerUpdate updates[R::max_captures];
+    for (size_t i = 0; i < body.outputs.size(); ++i) {
+      if (!closure.captures[i].is_watch_cell())
+        return std::nullopt;
+      auto *cell = closure.captures[i].as_watch_cell().get();
+      Value before;
+      if (!cell || !cell->try_read_unwatched(&before) || !before.is_integer())
+        return std::nullopt;
+      numbers[i + 1] = before.as_integer();
+      updates[i] = {cell, numbers[i + 1], 0, body.outputs[i] != int(i + 1)};
+    }
+    for (size_t d = body.outputs.size() + 1; d < body.steps.size(); ++d) {
+      const auto &step = body.steps[d];
+      int a = step.lhs, b = step.rhs;
+      switch (step.op) {
+      case R::Literal:
+        if (step.kind == R::String)
+          texts[d] = &module_.strings[step.literal];
+        else
+          numbers[d] = step.literal;
+        break;
+      case R::Size:
+        numbers[d] = map ? map->entries.size() : list->items.size();
+        break;
+      case R::Key:
+      case R::Column: {
+        const Value *value;
+        if (map) {
+          auto id = static_cast<std::uint32_t>(step.literal);
+          auto entry = map_value_find_entry(*map, Value::symbol(id), id);
+          if (!entry)
+            return std::nullopt;
+          value = &entry->value;
+        } else {
+          if (static_cast<std::uint64_t>(step.literal) >= list->items.size())
+            return std::nullopt;
+          value = &list->items[step.literal];
+        }
+        if (step.kind == R::Integer) {
+          if (!value->is_integer())
+            return std::nullopt;
+          numbers[d] = value->as_integer();
+        } else {
+          texts[d] = string_text_ref_from_value(*value);
+          if (!texts[d])
+            return std::nullopt;
+        }
+        break;
+      }
+      case R::Length: {
+        std::int64_t length = 0;
+        for (unsigned char c : *texts[a])
+          length += (c & 0xc0) != 0x80;
+        numbers[d] = length;
+        break;
+      }
+      case R::Decimal:
+        scratch[step.literal] = std::to_string(numbers[a]);
+        texts[d] = &scratch[step.literal];
+        break;
+      case R::Concat:
+        scratch[step.literal] = *texts[a] + *texts[b];
+        texts[d] = &scratch[step.literal];
+        break;
+      case R::Add:
+        if (__builtin_add_overflow(numbers[a], numbers[b], &numbers[d]))
+          return std::nullopt;
+        break;
+      case R::Sub:
+        if (__builtin_sub_overflow(numbers[a], numbers[b], &numbers[d]))
+          return std::nullopt;
+        break;
+      case R::Mul:
+        if (__builtin_mul_overflow(numbers[a], numbers[b], &numbers[d]))
+          return std::nullopt;
+        break;
+      case R::Remainder:
+        if (numbers[a] < 0 || numbers[b] <= 0)
+          return std::nullopt;
+        numbers[d] = numbers[a] % numbers[b];
+        break;
+      case R::RequireEqual:
+        if (body.steps[a].kind == R::String ? *texts[a] != *texts[b]
+                                            : numbers[a] != numbers[b])
+          return std::nullopt;
+        break;
+      default:
+        return std::nullopt;
+      }
+    }
+    for (size_t i = 0; i < body.outputs.size(); ++i)
+      updates[i].after = numbers[body.outputs[i]];
+    if (cancel.requested() ||
+        !RuntimeWatchCell::try_commit_integers(updates, body.outputs.size()))
+      return std::nullopt;
+    return Value::integer(numbers[body.result]);
+  }
+
   std::optional<Value> inline_value_block(const QuickCode &quick,
       const ClosureValue &closure, const Value *args,
       const RuntimeRunCancellationCheckpoint &cancellation) {
+    if (quick.row_block)
+      return inline_row_block(*quick.row_block, closure, args[0], cancellation);
     std::array<Value, 64> regs;
     for (unsigned i = 0; i < quick.bound_params; ++i) {
       if (args[i].is_watch_cell()) return std::nullopt;
@@ -2860,10 +2993,13 @@ private:
     if (!ensure_lifecycle_access(frame, block)) {
       return std::nullopt;
     }
-    const IntrusivePtr<ClosureValue> closure =
-        prepared != nullptr && prepared->closure != nullptr
-            ? prepared->closure
-            : block.as_closure();
+    // A prepared call already keeps the closure alive across iterations.
+    IntrusivePtr<ClosureValue> owned_closure;
+    const ClosureValue *closure = prepared ? prepared->closure.get() : nullptr;
+    if (closure == nullptr) {
+      owned_closure = block.as_closure();
+      closure = owned_closure.get();
+    }
     if (closure == nullptr) {
       set_fault(frame, "TypeError", "closure value is null");
       return std::nullopt;
@@ -2892,7 +3028,7 @@ private:
                              std::unique_ptr<Frame> reusable) {
         static_cast<Vm *>(context)->recycle_frame(std::move(reusable));
       };
-      prepared->closure = closure;
+      if (owned_closure) prepared->closure = std::move(owned_closure);
       prepared->code = code;
       prepared->arg_count = arg_count;
       prepared->rest_index = rest_param_index_for_code(code->code_id);
@@ -3538,6 +3674,15 @@ private:
       return result;
     }
 
+    const auto &quick = quick_code_for(*code);
+    if (quick.row_block) {
+      if (auto answer = inline_row_block(*quick.row_block, *closure, value,
+                                         current_runtime_run_cancel_checkpoint())) {
+        result.status = StdlibBlockStatus::Returned;
+        result.value = std::move(*answer);
+        return result;
+      }
+    }
     const FastCallStatus fast_status = try_evaluate_simple_stream_block(
         frame, *closure, *code, value, &result);
     if (fast_status == FastCallStatus::Matched ||
@@ -5511,7 +5656,12 @@ private:
         ++quick.bound_params;
       }
       quick.inline_integer_body = is_inline_integer_body(module, code, quick);
-      quick.inline_value_body = !quick.inline_integer_body && is_inline_value_body(module, code, quick);
+      if (quick.bound_params == 1 && !quick.inline_integer_body) {
+        if (auto body = bytecode::row_block(module, code))
+          quick.row_block = std::make_unique<bytecode::RowBlock>(std::move(*body));
+      }
+      quick.inline_value_body = quick.row_block ||
+          (!quick.inline_integer_body && is_inline_value_body(module, code, quick));
       if (!quick.inline_integer_body)
         quick.forward_arg_regs = forward_block_args(code, quick);
       quick.indexed_adapter = is_indexed_adapter(module, code, quick);
@@ -5529,373 +5679,138 @@ private:
     return inserted.first->second;
   }
 
-  bool instruction_selector_is(const Instruction &insn,
-                               const std::string &selector) const {
-    if (insn.opcode != Opcode::Send) {
+  bool try_numeric_body(const BcCode &code, const ClosureValue &closure,
+                        const FastCallArg *args, unsigned argc,
+                        std::int64_t *out) {
+    using B = bytecode::NumericBody;
+    if (code.kind != CodeKind::Method || state_->step_budget_enabled ||
+        run_cancellation_unwinding_ || parkable_ || task_module_ ||
+        numeric_policy_.bits != 64 || numeric_policy_.min >= 0)
       return false;
+    auto it = numeric_bodies_.find(code.code_id);
+    if (it == numeric_bodies_.end()) {
+      it = numeric_bodies_
+               .emplace(code.code_id, bytecode::numeric_body(module_, code))
+               .first;
     }
-    std::uint32_t selector_id = 0;
-    return quick_operand_u32(insn, 2, &selector_id) &&
-           selector_id < runtime_symbols_.size() &&
-           runtime_symbols_[selector_id] == selector;
-  }
+    if (!it->second || argc != static_cast<unsigned>(it->second->argc))
+      return false;
+    const auto &body = *it->second;
+    const auto &cancel = current_runtime_run_cancel_checkpoint();
+    if (cancel.requested() || state_->heap.pending_gc_request())
+      return false;
 
-  DirectClosureKind classify_direct_closure(const BcCode &code) const {
-    if (code.kind != CodeKind::Method) {
-      return DirectClosureKind::None;
-    }
-
-    if (code.capture_layout.empty() && code.instructions.size() == 3U &&
-        instruction_selector_is(code.instructions[0], "[]") &&
-        code.instructions[1].opcode == Opcode::CloseUpvalues &&
-        code.instructions[2].opcode == Opcode::Return &&
-        quick_operand_reg_equals(code.instructions[0], 0, 2) &&
-        quick_operand_reg_equals(code.instructions[0], 1, 0) &&
-        quick_operand_reg_equals(code.instructions[0], 4, 1) &&
-        quick_operand_reg_equals(code.instructions[2], 0, 2)) {
-      return DirectClosureKind::SequenceIndex;
-    }
-
-    if (code.capture_layout.empty() && code.instructions.size() == 5U &&
-        instruction_selector_is(code.instructions[0], "/") &&
-        instruction_selector_is(code.instructions[1], "*") &&
-        instruction_selector_is(code.instructions[2], "-") &&
-        code.instructions[3].opcode == Opcode::CloseUpvalues &&
-        code.instructions[4].opcode == Opcode::Return &&
-        quick_operand_reg_equals(code.instructions[0], 0, 4) &&
-        quick_operand_reg_equals(code.instructions[0], 1, 0) &&
-        quick_operand_reg_equals(code.instructions[0], 4, 1) &&
-        quick_operand_reg_equals(code.instructions[1], 0, 3) &&
-        quick_operand_reg_equals(code.instructions[1], 1, 4) &&
-        quick_operand_reg_equals(code.instructions[1], 4, 1) &&
-        quick_operand_reg_equals(code.instructions[2], 0, 2) &&
-        quick_operand_reg_equals(code.instructions[2], 1, 0) &&
-        quick_operand_reg_equals(code.instructions[2], 4, 3) &&
-        quick_operand_reg_equals(code.instructions[4], 0, 2)) {
-      return DirectClosureKind::LaneIndex;
-    }
-
-    if (code.capture_layout.empty() && code.instructions.size() == 8U &&
-        code.instructions[0].opcode == Opcode::Safepoint &&
-        instruction_selector_is(code.instructions[1], ">") &&
-        code.instructions[2].opcode == Opcode::JumpIfFalse &&
-        instruction_selector_is(code.instructions[3], "-") &&
-        code.instructions[4].opcode == Opcode::Move &&
-        code.instructions[5].opcode == Opcode::Jump &&
-        code.instructions[6].opcode == Opcode::CloseUpvalues &&
-        code.instructions[7].opcode == Opcode::Return &&
-        quick_operand_reg_equals(code.instructions[1], 0, 2) &&
-        quick_operand_reg_equals(code.instructions[1], 1, 0) &&
-        quick_operand_reg_equals(code.instructions[1], 4, 1) &&
-        quick_operand_reg_equals(code.instructions[2], 0, 2) &&
-        quick_operand_reg_equals(code.instructions[3], 0, 3) &&
-        quick_operand_reg_equals(code.instructions[3], 1, 0) &&
-        quick_operand_reg_equals(code.instructions[3], 4, 1) &&
-        quick_operand_reg_equals(code.instructions[4], 0, 0) &&
-        quick_operand_reg_equals(code.instructions[4], 1, 3) &&
-        quick_operand_reg_equals(code.instructions[7], 0, 0)) {
-      std::uint32_t false_target = 0;
-      std::uint32_t loop_target = 0;
-      if (quick_operand_u32(code.instructions[2], 1, &false_target) &&
-          quick_operand_u32(code.instructions[5], 0, &loop_target) &&
-          false_target == 6U && loop_target == 0U) {
-        return DirectClosureKind::WrapSubtract;
+    // Never speculate through a watched cell or across task execution.
+    if (!body.guards.empty()) {
+      if (prelude_task_module_)
+        return false;
+      IntrusivePtr<ClosureValue> callees[B::max_guards];
+      int i = 0;
+      for (auto g : body.guards) {
+        const auto &captures =
+            g.parent < 0 ? closure.captures : callees[g.parent]->captures;
+        if (size_t(g.slot) >= captures.size() ||
+            dispatch_registry().native_package_code_binding(g.code_id) ||
+            code_needs_param_shaping(g.code_id))
+          return false;
+        Value value = captures[g.slot];
+        if (value.is_watch_cell()) {
+          auto cell = value.as_watch_cell();
+          if (!cell || !cell->try_read_unwatched(&value))
+            return false;
+        }
+        if (!value.is_closure())
+          return false;
+        auto target = value.as_closure();
+        if (!target || target->code_id != g.code_id ||
+            lifecycle_access_error_name(target->header))
+          return false;
+        callees[i++] = std::move(target);
       }
     }
 
-    if (code.capture_layout.size() == 1U && code.instructions.size() == 12U &&
-        instruction_selector_is(code.instructions[0], "+") &&
-        code.instructions[1].opcode == Opcode::LoadK &&
-        instruction_selector_is(code.instructions[2], "+") &&
-        code.instructions[3].opcode == Opcode::Move &&
-        code.instructions[4].opcode == Opcode::LoadK &&
-        instruction_selector_is(code.instructions[5], "*") &&
-        code.instructions[6].opcode == Opcode::Move &&
-        code.instructions[7].opcode == Opcode::LoadUpval &&
-        code.instructions[8].opcode == Opcode::LoadK &&
-        code.instructions[9].opcode == Opcode::Call &&
-        code.instructions[10].opcode == Opcode::CloseUpvalues &&
-        code.instructions[11].opcode == Opcode::Return) {
-      return DirectClosureKind::MixLinearWrap;
-    }
-
-    if (code.capture_layout.size() == 2U && code.instructions.size() == 35U &&
-        instruction_selector_is(code.instructions[1], "[]") &&
-        instruction_selector_is(code.instructions[4], "[]") &&
-        instruction_selector_is(code.instructions[7], "[]") &&
-        code.instructions[9].opcode == Opcode::LoadUpval &&
-        code.instructions[10].opcode == Opcode::LoadUpval &&
-        code.instructions[12].opcode == Opcode::Call &&
-        instruction_selector_is(code.instructions[13], "+") &&
-        instruction_selector_is(code.instructions[14], "+") &&
-        code.instructions[15].opcode == Opcode::Call &&
-        instruction_selector_is(code.instructions[17], ">") &&
-        instruction_selector_is(code.instructions[19], "-") &&
-        instruction_selector_is(code.instructions[22], "-") &&
-        code.instructions[24].opcode == Opcode::LoadUpval &&
-        code.instructions[26].opcode == Opcode::Call &&
-        instruction_selector_is(code.instructions[27], "*") &&
-        instruction_selector_is(code.instructions[28], "+") &&
-        code.instructions[29].opcode == Opcode::LoadUpval &&
-        code.instructions[31].opcode == Opcode::Call &&
-        instruction_selector_is(code.instructions[32], "+") &&
-        code.instructions[34].opcode == Opcode::Return) {
-      return DirectClosureKind::ScoreRow;
-    }
-
-    return DirectClosureKind::None;
-  }
-
-  DirectClosureKind direct_closure_kind_for(const BcCode &code) {
-    const auto found = direct_closure_kinds_.find(code.code_id);
-    if (found != direct_closure_kinds_.end()) {
-      return found->second;
-    }
-    const DirectClosureKind kind = classify_direct_closure(code);
-    direct_closure_kinds_[code.code_id] = kind;
-    return kind;
-  }
-
-  static bool fast_call_arg_integer(const FastCallArg &arg, std::int64_t *out) {
-    if (arg.int_valid) {
-      *out = arg.int_value;
+    // Root arguments own all lists reachable by indexing. The plan neither
+    // allocates language objects nor mutates a list.
+    union Slot {
+      std::int64_t i;
+      const std::vector<Value> *items;
+    };
+    Slot slots[B::max_slots];
+    auto load = [&](int dst, const Value &value) {
+      if (body.kinds[dst] == B::Int) {
+        if (!value.is_integer())
+          return false;
+        slots[dst].i = value.as_integer();
+      } else {
+        if (!value.is_list())
+          return false;
+        auto list = value.as_list();
+        if (!list || lifecycle_access_error_name(list->header))
+          return false;
+        slots[dst].items = &list->items;
+      }
       return true;
+    };
+    for (unsigned i = 0; i < argc; ++i) {
+      if (args[i].int_valid && body.kinds[i] == B::Int)
+        slots[i].i = args[i].int_value;
+      else if (!load(i, args[i].value))
+        return false;
     }
-    if (arg.value.is_integer()) {
-      *out = arg.value.as_integer();
-      return true;
+    for (auto c : body.constants)
+      slots[c.first].i = c.second;
+    const auto *const first = body.steps.data();
+    const auto *const end = first + body.steps.size();
+    unsigned backedges = 0;
+    for (const auto *pc = first; pc != end;) {
+      const auto &s = *pc++;
+      const Slot &a = slots[s.lhs], &b = slots[s.rhs];
+      switch (s.op) {
+      case B::Copy:
+        slots[s.dst] = a;
+        break;
+      case B::Count:
+        slots[s.dst].i = static_cast<std::int64_t>(a.items->size());
+        break;
+      case B::Index:
+        if (static_cast<std::uint64_t>(b.i) >= a.items->size() ||
+            !load(s.dst, (*a.items)[b.i]))
+          return false;
+        break;
+      case B::Add:
+        if (__builtin_add_overflow(a.i, b.i, &slots[s.dst].i))
+          return false;
+        break;
+      case B::Sub:
+        if (__builtin_sub_overflow(a.i, b.i, &slots[s.dst].i))
+          return false;
+        break;
+      case B::Mul:
+        if (__builtin_mul_overflow(a.i, b.i, &slots[s.dst].i))
+          return false;
+        break;
+      case B::Div:
+        if (!b.i || (b.i == -1 && a.i == INT64_MIN))
+          return false;
+        slots[s.dst].i = a.i / b.i;
+        break;
+      case B::JumpLe:
+      case B::JumpGe:
+      case B::Jump: {
+        if ((s.op == B::JumpLe && a.i > b.i) ||
+            (s.op == B::JumpGe && a.i < b.i))
+          break;
+        const auto *target = first + s.dst;
+        if (target < pc && (++backedges & 127U) == 0 &&
+            (cancel.requested() || state_->heap.pending_gc_request()))
+          return false;
+        pc = target;
+        break;
+      }
+      }
     }
-    return false;
-  }
-
-  bool integer_constant_loaded_at(const BcCode &code, std::size_t pc,
-                                  std::int64_t *out) const {
-    if (pc >= code.instructions.size()) {
-      return false;
-    }
-    const Instruction &insn = code.instructions[pc];
-    if (insn.opcode != Opcode::LoadK) {
-      return false;
-    }
-    std::uint32_t const_id = 0;
-    if (!quick_operand_u32(insn, 1, &const_id) ||
-        const_id >= module_.const_pool.size()) {
-      return false;
-    }
-    const Constant &constant = module_.const_pool[const_id];
-    if (constant.kind != ConstantKind::Integer) {
-      return false;
-    }
-    *out = constant.int_value;
+    *out = slots[body.result].i;
     return true;
-  }
-
-  bool captured_closure_has_kind(Frame &frame, const Value &capture,
-                                 DirectClosureKind expected) {
-    const Value value = unwrap_watch_value_for_read(capture);
-    if (!value.is_closure()) {
-      return false;
-    }
-    if (!ensure_lifecycle_access(frame, value)) {
-      return false;
-    }
-    const IntrusivePtr<ClosureValue> closure = value.as_closure();
-    if (closure == nullptr) {
-      return false;
-    }
-    const BcCode *code = lookup_code(closure->code_id);
-    return code != nullptr && direct_closure_kind_for(*code) == expected;
-  }
-
-  bool integer_from_sequence_item(const std::vector<Value> &items,
-                                  std::size_t index, std::int64_t *out) const {
-    if (index >= items.size()) {
-      return false;
-    }
-    if (!items[index].is_integer()) {
-      return false;
-    }
-    *out = items[index].as_integer();
-    return true;
-  }
-
-  FastCallStatus try_evaluate_direct_closure(
-      Frame &frame, const BcCode &code, const FastCallArg *args,
-      std::uint32_t arg_count, const std::vector<Value> &captures,
-      Value *value_out, std::int64_t *int_out, bool *int_result) {
-    *int_result = false;
-    if ((code.flags & bytecode::kCodeFlagNonlocalReturnBlock) != 0U) {
-      return FastCallStatus::NotHandled;
-    }
-    const DirectClosureKind kind = direct_closure_kind_for(code);
-    if (kind == DirectClosureKind::None) {
-      return FastCallStatus::NotHandled;
-    }
-
-    if (kind == DirectClosureKind::SequenceIndex) {
-      if (arg_count != 2U || args[0].int_valid) {
-        return FastCallStatus::NotHandled;
-      }
-      std::int64_t index = 0;
-      if (!fast_call_arg_integer(args[1], &index)) {
-        return FastCallStatus::NotHandled;
-      }
-      const std::vector<Value> *items =
-          sequence_items_view(frame, args[0].value);
-      if (fault_.has_value()) {
-        return FastCallStatus::Faulted;
-      }
-      if (items == nullptr) {
-        return FastCallStatus::NotHandled;
-      }
-      const std::optional<std::size_t> normalized =
-          normalize_sequence_index(frame, index, items->size(), "collection");
-      if (!normalized.has_value()) {
-        return FastCallStatus::Faulted;
-      }
-      *value_out = (*items)[*normalized];
-      return FastCallStatus::Matched;
-    }
-
-    std::int64_t first = 0;
-    std::int64_t second = 0;
-    if (kind != DirectClosureKind::ScoreRow &&
-        (arg_count != 2U || !fast_call_arg_integer(args[0], &first) ||
-         !fast_call_arg_integer(args[1], &second))) {
-      return FastCallStatus::NotHandled;
-    }
-
-    if (kind == DirectClosureKind::LaneIndex) {
-      if (second == 0) {
-        raise_runtime_error(frame, "ZeroDivisionError", "division by zero");
-        return FastCallStatus::Faulted;
-      }
-      if (first == std::numeric_limits<std::int64_t>::min() && second == -1) {
-        // Let the generic closure body apply the numeric overflow policy.
-        return FastCallStatus::NotHandled;
-      }
-      *int_out = first - (first / second) * second;
-      *int_result = true;
-      return FastCallStatus::Matched;
-    }
-
-    if (kind == DirectClosureKind::WrapSubtract) {
-      if (second <= 0) {
-        return FastCallStatus::NotHandled;
-      }
-      while (first > second) {
-        first -= second;
-      }
-      *int_out = first;
-      *int_result = true;
-      return FastCallStatus::Matched;
-    }
-
-    if (kind == DirectClosureKind::MixLinearWrap) {
-      if (captures.size() != 1U ||
-          !captured_closure_has_kind(frame, captures[0],
-                                     DirectClosureKind::WrapSubtract)) {
-        if (fault_.has_value()) {
-          return FastCallStatus::Faulted;
-        }
-        return FastCallStatus::NotHandled;
-      }
-      std::int64_t add_constant = 0;
-      std::int64_t multiply_constant = 0;
-      std::int64_t limit = 0;
-      if (!integer_constant_loaded_at(code, 1, &add_constant) ||
-          !integer_constant_loaded_at(code, 4, &multiply_constant) ||
-          !integer_constant_loaded_at(code, 8, &limit) || limit <= 0) {
-        return FastCallStatus::NotHandled;
-      }
-      std::int64_t mixed = first + second + add_constant;
-      mixed *= multiply_constant;
-      while (mixed > limit) {
-        mixed -= limit;
-      }
-      *int_out = mixed;
-      *int_result = true;
-      return FastCallStatus::Matched;
-    }
-
-    if (kind == DirectClosureKind::ScoreRow) {
-      if (arg_count != 3U || args[0].int_valid || args[1].int_valid ||
-          captures.size() != 2U ||
-          !captured_closure_has_kind(frame, captures[0],
-                                     DirectClosureKind::MixLinearWrap) ||
-          !captured_closure_has_kind(frame, captures[1],
-                                     DirectClosureKind::SequenceIndex)) {
-        if (fault_.has_value()) {
-          return FastCallStatus::Faulted;
-        }
-        return FastCallStatus::NotHandled;
-      }
-      std::int64_t bias = 0;
-      if (!fast_call_arg_integer(args[2], &bias)) {
-        return FastCallStatus::NotHandled;
-      }
-
-      const std::vector<Value> *row_items =
-          sequence_items_view(frame, args[0].value);
-      if (fault_.has_value()) {
-        return FastCallStatus::Faulted;
-      }
-      const std::vector<Value> *weight_items =
-          sequence_items_view(frame, args[1].value);
-      if (fault_.has_value()) {
-        return FastCallStatus::Faulted;
-      }
-      if (row_items == nullptr || weight_items == nullptr) {
-        return FastCallStatus::NotHandled;
-      }
-
-      std::int64_t x = 0;
-      std::int64_t y = 0;
-      std::int64_t z = 0;
-      std::int64_t w0 = 0;
-      std::int64_t w1 = 0;
-      std::int64_t w2 = 0;
-      if (!integer_from_sequence_item(*row_items, 0, &x) ||
-          !integer_from_sequence_item(*row_items, 1, &y) ||
-          !integer_from_sequence_item(*row_items, 2, &z) ||
-          !integer_from_sequence_item(*weight_items, 0, &w0) ||
-          !integer_from_sequence_item(*weight_items, 1, &w1) ||
-          !integer_from_sequence_item(*weight_items, 2, &w2)) {
-        return FastCallStatus::NotHandled;
-      }
-
-      const BcCode *mix_code = nullptr;
-      const Value mix_capture = unwrap_watch_value_for_read(captures[0]);
-      if (mix_capture.is_closure()) {
-        const IntrusivePtr<ClosureValue> mix_closure = mix_capture.as_closure();
-        if (mix_closure != nullptr) {
-          mix_code = lookup_code(mix_closure->code_id);
-        }
-      }
-      std::int64_t add_constant = 17;
-      std::int64_t multiply_constant = 13;
-      std::int64_t limit = 2147483647;
-      if (mix_code != nullptr) {
-        (void)integer_constant_loaded_at(*mix_code, 1, &add_constant);
-        (void)integer_constant_loaded_at(*mix_code, 4, &multiply_constant);
-        (void)integer_constant_loaded_at(*mix_code, 8, &limit);
-      }
-      if (limit <= 0) {
-        return FastCallStatus::NotHandled;
-      }
-
-      std::int64_t mixed = x + w0 + y + bias + add_constant;
-      mixed *= multiply_constant;
-      while (mixed > limit) {
-        mixed -= limit;
-      }
-      mixed = mixed > z ? mixed - z : z - mixed;
-      *int_out = mixed + w1 * y + w2;
-      *int_result = true;
-      return FastCallStatus::Matched;
-    }
-
-    return FastCallStatus::NotHandled;
   }
 
   void initialize_frame_register_file(Frame &frame, const BcCode &code) {
@@ -6784,30 +6699,17 @@ private:
       }
     }
 
-    Value direct_value = Value::null();
-    std::int64_t direct_int = 0;
-    bool direct_int_result = false;
-    const FastCallStatus direct_status = try_evaluate_direct_closure(
-        frame, *code, args, pos_count, closure->captures, &direct_value,
-        &direct_int, &direct_int_result);
-    if (direct_status == FastCallStatus::Faulted) {
+    if (!ensure_closure_arity(frame, *code, pos_count)) {
       return FastCallStatus::Faulted;
     }
-    if (direct_status == FastCallStatus::Matched) {
-      const bool wrote =
-          direct_int_result
-              ? write_integer_reg_unboxed(frame, dst, direct_int)
-              : write_reg_fast_plain(frame, dst, std::move(direct_value));
-      if (!wrote) {
+    std::int64_t direct_int;
+    if (try_numeric_body(*code, *closure, args, pos_count, &direct_int)) {
+      if (!write_integer_reg_unboxed(frame, dst, direct_int))
         return FastCallStatus::Faulted;
-      }
       ++frame.pc;
       return FastCallStatus::Matched;
     }
 
-    if (!ensure_closure_arity(frame, *code, pos_count)) {
-      return FastCallStatus::Faulted;
-    }
     const auto &cancellation = current_runtime_run_cancel_checkpoint();
     if (!state_->step_budget_enabled && !run_cancellation_unwinding_ &&
         !cancellation.requested() && code->kind == CodeKind::Block) {
@@ -34091,15 +33993,18 @@ private:
       case QuickOpcode::BareRead:
         // A bare identifier invokes function values. Watched cells can hold
         // such values, and their reads must still record dependencies.
-        if (!frame.has_watch_registers && quick->b < frame.regs.size() &&
-            !frame.regs[quick->b].is_closure() &&
-            !frame.regs[quick->b].is_native_function()) {
-          const Value value = read_reg(frame, quick->b);
-          if (fault_ || !write_reg(frame, quick->a, value)) {
+        if (quick->b < frame.initialized.size() && frame.initialized[quick->b] &&
+            !(frame.has_watch_registers && frame.regs[quick->b].is_watch_cell())) {
+          if (quick->b < frame.int_valid.size() && frame.int_valid[quick->b]) {
+            if (write_integer_reg_unboxed(frame, quick->a, frame.int64_regs[quick->b]))
+              ++frame.pc;
             return;
           }
-          ++frame.pc;
-          return;
+          const Value &value = frame.regs[quick->b];
+          if (!value.is_closure() && !value.is_native_function()) {
+            if (write_reg_fast_plain(frame, quick->a, value)) ++frame.pc;
+            return;
+          }
         }
         break;
       case QuickOpcode::Fallback:
@@ -36369,7 +36274,7 @@ private:
   std::uint64_t constant_lookup_bindings_revision_ = 0;
   std::uint64_t constant_lookup_modules_revision_ = 0;
   std::uint64_t constant_lookup_errors_revision_ = 0;
-  std::unordered_map<std::uint32_t, DirectClosureKind> direct_closure_kinds_;
+  std::unordered_map<std::uint32_t, std::optional<bytecode::NumericBody>> numeric_bodies_;
   std::unordered_map<std::uint32_t, std::vector<std::unique_ptr<Frame>>>
       frame_pool_;
   std::vector<std::unique_ptr<Vm>> block_vm_pool_;

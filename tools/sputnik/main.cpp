@@ -5,6 +5,8 @@
 #include "bytecode/format.h"
 #include "bytecode/graph_linker.h"
 #include "bytecode/trivial_body.h"
+#include "bytecode/numeric_body.h"
+#include "bytecode/row_block.h"
 #include "frontend/ast/expr.h"
 #include "frontend/binder/binder.h"
 #include "frontend/checker/checker.h"
@@ -5017,8 +5019,235 @@ NativeRegisterAllocation native_cpp_compact_register_allocation(
   return allocation;
 }
 
+static void emit_native_row_block(std::ostream &out,
+                                  const sputnik::bytecode::BcModule &module,
+                                  const sputnik::bytecode::BcCode &code,
+                                  const NativeCppBuildPlan &plan) {
+  using R = sputnik::bytecode::RowBlock;
+  if (plan.uses_native_threaded_runtime || plan.numeric_policy.bits != 64 ||
+      plan.numeric_policy.min >= 0)
+    return;
+  auto body = sputnik::bytecode::row_block(module, code);
+  if (!body)
+    return;
+  const char *miss = "goto row_miss;\n";
+  auto name = [](size_t i) { return "v" + std::to_string(i); };
+  out << "  if(args.size()==1 && current_closure && "
+         "current_closure->capture_view().size()=="
+      << body->outputs.size()
+      << "U && args[0].tag==NativeValue::Tag::" << (body->map ? "Map" : "List")
+      << " && args[0].heap_value) {\n"
+      << "    native_cycle_checkpoint_if_due();\n";
+  if (body->map)
+    out << "    const auto &row=as_map(args[0]); if(row.strict) " << miss;
+  else
+    out << "    const auto &row=*static_cast<const NativeList "
+           "*>(args[0].heap_value); if(row.lazy_chars) "
+        << miss;
+  for (size_t i = 0; i < body->outputs.size(); ++i) {
+    out << "    auto *cell" << i << "=current_closure->capture_view()[" << i
+        << "];\n"
+        << "    if(!cell" << i << " || cell" << i
+        << "->value.tag!=NativeValue::Tag::Integer) " << miss;
+    for (size_t j = 0; j < i; ++j)
+      out << "    if(cell" << i << "==cell" << j << ") " << miss;
+    out << "    const auto " << name(i + 1) << "=cell" << i
+        << "->value.scalar_value;\n";
+  }
+  for (size_t i = body->outputs.size() + 1; i < body->steps.size(); ++i) {
+    auto step = body->steps[i];
+    auto a = name(step.lhs), b = name(step.rhs), d = name(i);
+    auto number = [&](const std::string &expr) {
+      out << "    const std::int64_t " << d << "=" << expr << ";\n";
+    };
+    switch (step.op) {
+    case R::Literal:
+      if (step.kind == R::Integer)
+        number(cpp_decimal_i64(step.literal));
+      if (step.kind == R::String)
+        out << "    const auto &" << d
+            << "=native_string_text(NativeValue::string_ref(" << step.literal
+            << "));\n";
+      break;
+    case R::Size:
+      number(body->map ? "row.entries.size()" : "row.items.size()");
+      break;
+    case R::Key:
+    case R::Column:
+      if (body->map) {
+        out << "    const auto *entry" << i
+            << "=native_map_find_entry(args[0],NativeValue::symbol_ref("
+            << step.literal << "));\n"
+            << "    if (!entry" << i << ") " << miss << "    const auto &field"
+            << i << "=entry" << i << "->second;\n";
+      } else {
+        out << "    if (row.items.size()<=" << step.literal << "ULL) " << miss
+            << "    const auto &field" << i << "=row.items[" << step.literal
+            << "ULL];\n";
+      }
+      if (step.kind == R::Integer) {
+        out << "    if(field" << i << ".tag!=NativeValue::Tag::Integer) "
+            << miss;
+        number("field" + std::to_string(i) + ".scalar_value");
+      } else {
+        out << "    if(!native_value_is_string(field" << i << ")) " << miss
+            << "    const auto &" << d << "=native_string_text(field" << i
+            << ");\n";
+      }
+      break;
+    case R::Length:
+      number("native_string_codepoint_count(" + a + ")");
+      break;
+    case R::Decimal:
+      out << "    const auto " << d << "=std::to_string(" << a << ");\n";
+      break;
+    case R::Concat:
+      out << "    const auto " << d << "=" << a << "+" << b << ";\n";
+      break;
+    case R::Add:
+    case R::Sub:
+    case R::Mul:
+      out << "    std::int64_t " << d << "; if (__builtin_"
+          << (step.op == R::Add   ? "add"
+              : step.op == R::Sub ? "sub"
+                                  : "mul")
+          << "_overflow(" << a << "," << b << ",&" << d << ")) " << miss;
+      break;
+    case R::Remainder:
+      out << "    if (" << a << "<0 || " << b << "<=0) " << miss;
+      number(a + "%" + b);
+      break;
+    case R::RequireEqual:
+      out << "    if(" << a << "!=" << b << ") " << miss;
+      break;
+    case R::Input:
+    case R::Capture:
+      break;
+    }
+  }
+  for (size_t i = 0; i < body->outputs.size(); ++i)
+    if (body->outputs[i] != int(i + 1))
+      out << "    cell" << i
+          << "->value.scalar_value=" << name(body->outputs[i]) << ";\n";
+  out << "    return NativeValue::integer(" << name(body->result)
+      << ");\n  }\n  row_miss:;\n";
+}
+
+// Inline the same guarded, side-effect-free body as the VM. On a guard miss
+// the original registers and arguments are untouched, so the normal path
+// supplies dynamic dispatch, diagnostics, and profile-specific arithmetic.
+static void emit_native_numeric_body(std::ostream &out,
+                                     const sputnik::bytecode::BcModule &module,
+                                     const sputnik::bytecode::BcCode &code,
+                                     const NativeCppBuildPlan &plan) {
+  using B = sputnik::bytecode::NumericBody;
+  if (plan.uses_native_threaded_runtime || plan.numeric_policy.bits != 64 ||
+      plan.numeric_policy.min >= 0)
+    return;
+  const auto body = sputnik::bytecode::numeric_body(module, code);
+  if (!body)
+    return;
+  for (auto g : body->guards)
+    if (!plan.native_code_ids.count(g.code_id))
+      return;
+
+  out << "  if (args.size() == " << body->argc << "U) {\n"
+      << "    native_cycle_checkpoint_if_due();\n";
+  const char *miss = "goto numeric_miss;\n";
+  for (size_t i = 0; i < body->guards.size(); ++i) {
+    auto g = body->guards[i];
+    auto parent =
+        g.parent < 0 ? "current_closure" : "callee" + std::to_string(g.parent);
+    out << "    if (!" << parent << " || " << parent
+        << "->capture_view().size() <= " << g.slot << "U) " << miss
+        << "    const auto *cell" << i << " = " << parent << "->capture_view()["
+        << g.slot << "];\n"
+        << "    if (!cell" << i << " || cell" << i
+        << "->value.tag != NativeValue::Tag::Closure) " << miss
+        << "    const auto *callee" << i
+        << " = static_cast<NativeClosure *>(cell" << i
+        << "->value.heap_value);\n"
+        << "    if (!callee" << i << " || callee" << i
+        << "->code_id != " << g.code_id << "U) " << miss;
+  }
+  for (size_t i = 0; i < body->kinds.size(); ++i)
+    out << "    "
+        << (body->kinds[i] == B::Int ? "std::int64_t " : "const NativeList *")
+        << "v" << i << ";\n";
+  auto load = [&](int d, const std::string &expr) {
+    out << "    { const auto &x = " << expr << ";\n";
+    if (body->kinds[d] == B::Int)
+      out << "      if (x.tag != NativeValue::Tag::Integer) " << miss
+          << "      v" << d << " = x.scalar_value; }\n";
+    else
+      out << "      if (x.tag != NativeValue::Tag::List) " << miss << "      v"
+          << d << " = static_cast<const NativeList *>(x.heap_value);\n"
+          << "      if (!v" << d << " || v" << d << "->lazy_chars) " << miss
+          << "    }\n";
+  };
+  for (int i = 0; i < body->argc; ++i)
+    load(i, "args[" + std::to_string(i) + "]");
+  for (auto c : body->constants)
+    out << "    v" << c.first << " = " << cpp_decimal_i64(c.second) << ";\n";
+  std::set<int> targets;
+  for (auto s : body->steps)
+    if (s.op == B::Jump || s.op == B::JumpLe || s.op == B::JumpGe)
+      targets.insert(s.dst);
+  int pc = 0;
+  auto label = [&]() {
+    if (targets.count(pc))
+      out << "  numeric_" << pc << ":\n";
+    ++pc;
+  };
+  for (auto s : body->steps) {
+    label();
+    auto a = "v" + std::to_string(s.lhs), b = "v" + std::to_string(s.rhs);
+    auto d = "v" + std::to_string(s.dst);
+    switch (s.op) {
+    case B::Copy:
+      out << "    " << d << " = " << a << ";\n";
+      break;
+    case B::Count:
+      out << "    " << d << " = " << a << "->items.size();\n";
+      break;
+    case B::Index:
+      out << "    if (static_cast<std::uint64_t>(" << b << ") >= " << a
+          << "->items.size()) " << miss;
+      load(s.dst, a + "->items[" + b + "]");
+      break;
+    case B::Add:
+    case B::Sub:
+    case B::Mul:
+      out << "    if (__builtin_"
+          << (s.op == B::Add   ? "add"
+              : s.op == B::Sub ? "sub"
+                               : "mul")
+          << "_overflow(" << a << ", " << b << ", &" << d << ")) " << miss;
+      break;
+    case B::Div:
+      out << "    if (" << b << " == 0 || (" << b << " == -1 && " << a
+          << " == INT64_MIN)) " << miss << "    " << d << " = " << a << " / "
+          << b << ";\n";
+      break;
+    case B::JumpLe:
+    case B::JumpGe:
+    case B::Jump:
+      out << "    ";
+      if (s.op != B::Jump)
+        out << "if (" << a << (s.op == B::JumpLe ? " <= " : " >= ") << b
+            << ") ";
+      out << "goto numeric_" << s.dst << ";\n";
+      break;
+    }
+  }
+  label();
+  out << "    return NativeValue::integer(v" << body->result
+      << ");\n  }\n  numeric_miss:;\n";
+}
+
 std::string
-emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
+emit_native_cpp_code_function(const NativeCppBuildPlan &plan,
+                              const sputnik::bytecode::BcModule &module,
                               const sputnik::bytecode::BcCode &code,
                               const std::set<std::uint32_t>
                                   &direct_chars_each_block_code_ids) {
@@ -5134,6 +5363,14 @@ emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
       out << "frame.regs[" << physical_reg(reg) << "] = " << expr << ";\n";
     }
   };
+  bool returns_errors = owns_handlers;
+  const auto checked_call = [&](std::uint32_t dst, const std::string &arguments) {
+    returns_errors = true;
+    out << "  { auto result = " << arguments << ", &pending_exception);\n"
+           "    if (pending_exception) goto handle_exception;\n";
+    write_reg_stmt(dst, "std::move(result)");
+    out << "  }\n";
+  };
   const auto write_int_reg_stmt = [&](std::uint32_t reg,
                                       const std::string &expr) {
     if (uses_scalar_lanes && reg < int_lane_used.size() &&
@@ -5220,6 +5457,8 @@ emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
   // A primitive return needs no register file, invocation frame or local
   // capture cells. Keep undersupplied argument reads on their legacy path.
   if (!uses_local_capture_cells && !needs_outer_try && !needs_handler_frame) {
+    emit_native_numeric_body(out, module, code, plan);
+    emit_native_row_block(out, module, code, plan);
     const auto body = sputnik::bytecode::trivial_body(
         module, code, native_cpp_argument_register_count(module, code));
     using Kind = sputnik::bytecode::TrivialBody::Kind;
@@ -5456,19 +5695,14 @@ emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
       out << "  native_bailout();\n";
     }
   };
+  out << "  NativeFailure pending_exception;\n";
   if (owns_handlers) {
     out << "  frame.pc = 0U;\n";
-    out << "  std::optional<NativeRaised> pending_exception;\n";
     out << "  std::optional<NativeThrown> pending_throw;\n";
     out << "  std::optional<NativeNonlocalReturn> pending_return;\n";
     out << "  while (true) {\n";
+    out << "    if (pending_exception) goto handle_exception;\n";
     out << "    try {\n";
-    out << "      if (pending_exception.has_value()) {\n";
-    out << "        NativeRaised reraised = "
-           "std::move(*pending_exception);\n";
-    out << "        pending_exception.reset();\n";
-    out << "        throw reraised;\n";
-    out << "      }\n";
     out << "      if (pending_throw) { auto signal = "
            "std::move(*pending_throw); pending_throw.reset(); throw signal; "
            "}\n";
@@ -6208,8 +6442,10 @@ emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
         operand_u32_value(instruction, block_index, &block_reg);
         expr << read_reg_expr(block_reg);
       }
-      expr << ")";
-      write_reg_stmt(dst, expr.str());
+      if (scalar_kind(callee, pc_scalar_state) == NativeScalarKind::PrintFunction)
+        write_reg_stmt(dst, expr.str() + ")");
+      else
+        checked_call(dst, expr.str());
       emit_next(pc, next_scalar_state);
       break;
     }
@@ -6651,7 +6887,7 @@ emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
       out << "  if (native_value_is_user_receiver(" << read_reg_expr(recv)
           << ") || " << read_reg_expr(recv)
           << ".tag == NativeValue::Tag::PackageModule) {\n";
-      write_reg_stmt(dst, "native_user_send(" + read_reg_expr(recv) +
+      checked_call(dst, "native_user_send(" + read_reg_expr(recv) +
                               ", " + selector_expr + ", " +
                               pos_args_expr(0U) + ", " + call_kw_args_expr() +
                               ", " +
@@ -6663,7 +6899,7 @@ emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
                               std::to_string(
                                   user_send_call_site_index.at(pc)) +
                               "], " + std::to_string(send_site_flags) +
-                              "U)");
+                              "U");
       out << "  } else if (native_value_is_special_receiver("
           << read_reg_expr(recv) << ")) {\n";
       write_reg_stmt(
@@ -8256,7 +8492,9 @@ emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
     case Opcode::Raise: {
       std::uint32_t src = 0;
       operand_u32_value(instruction, 0, &src);
-      out << "  native_raise(" << read_reg_expr(src) << ");\n";
+      returns_errors = true;
+      out << "  pending_exception.emplace(NativeRaised{" << read_reg_expr(src)
+          << "});\n  goto handle_exception;\n";
       break;
     }
     default:
@@ -8268,7 +8506,8 @@ emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
   if (owns_handlers) {
     out << "      default: native_bailout();\n";
     out << "      }\n";
-    out << "    } catch (const NativeRaised &raised) {\n";
+    out << "    } catch (NativeRaised &raised) {\n"
+           "      pending_exception = std::move(raised);\n    }\n";
     std::vector<sputnik::bytecode::HandlerEntry> handlers = code.handler_table;
     std::stable_sort(
         handlers.begin(), handlers.end(),
@@ -8277,40 +8516,6 @@ emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
           return lhs.protected_to - lhs.protected_from <
                  rhs.protected_to - rhs.protected_from;
         });
-    for (const sputnik::bytecode::HandlerEntry &handler : handlers) {
-      const std::uint32_t kind =
-          handler.flags == 0U
-              ? sputnik::bytecode::kHandlerKindLegacyRescue
-              : sputnik::bytecode::handler_kind(handler.flags);
-      const std::uint32_t exception_slot =
-          handler.flags == 0U
-              ? 0U
-              : sputnik::bytecode::handler_exception_slot(handler.flags);
-      const std::uint32_t result_slot =
-          handler.flags == 0U
-              ? 0U
-              : sputnik::bytecode::handler_result_slot(handler.flags);
-      if (kind == sputnik::bytecode::kHandlerKindCatch)
-        continue;
-      out << "      if (frame.pc >= " << handler.protected_from
-          << "U && frame.pc < " << handler.protected_to << "U) {\n";
-      out << "        frame.pc = " << handler.handler_pc << "U;\n";
-      out << "        try {\n";
-      out << "          std::optional<NativeRaised> next_exception = "
-             "sputnik_native_run_exception_handler(frame, raised, "
-          << handler.handler_code_id << "U, " << kind << "U, "
-          << exception_slot << "U, " << result_slot << "U);\n";
-      out << "          if (next_exception.has_value()) "
-             "pending_exception = std::move(next_exception);\n";
-      out << "        } catch (const NativeThrown &replacement) { "
-             "pending_throw = replacement; }\n";
-      out << "        catch (const NativeNonlocalReturn &replacement) { "
-             "pending_return = replacement; }\n";
-      out << "        continue;\n";
-      out << "      }\n";
-    }
-    out << "      throw;\n";
-    out << "    }\n";
     out << "    catch (const NativeThrown &signal) {\n";
     for (const auto &handler : handlers) {
       const auto kind = sputnik::bytecode::handler_kind(handler.flags);
@@ -8369,9 +8574,57 @@ emit_native_cpp_code_function(const sputnik::bytecode::BcModule &module,
     }
     out << "      throw;\n";
     out << "    }\n";
+    // Opted-in calls and C++ exceptions enter the same ordered rescue /
+    // ensure search. Pending replacements resume at the handler PC.
+    out << "  handle_exception:\n"
+           "    NativeRaised raised = std::move(*pending_exception);\n"
+           "    pending_exception.reset();\n";
+    for (const sputnik::bytecode::HandlerEntry &handler : handlers) {
+      const std::uint32_t kind =
+          handler.flags == 0U
+              ? sputnik::bytecode::kHandlerKindLegacyRescue
+              : sputnik::bytecode::handler_kind(handler.flags);
+      const std::uint32_t exception_slot =
+          handler.flags == 0U
+              ? 0U
+              : sputnik::bytecode::handler_exception_slot(handler.flags);
+      const std::uint32_t result_slot =
+          handler.flags == 0U
+              ? 0U
+              : sputnik::bytecode::handler_result_slot(handler.flags);
+      if (kind == sputnik::bytecode::kHandlerKindCatch)
+        continue;
+      out << "      if (frame.pc >= " << handler.protected_from
+          << "U && frame.pc < " << handler.protected_to << "U) {\n";
+      out << "        frame.pc = " << handler.handler_pc << "U;\n";
+      out << "        try {\n";
+      out << "          std::optional<NativeRaised> next_exception = "
+             "sputnik_native_run_exception_handler(frame, raised, "
+          << handler.handler_code_id << "U, " << kind << "U, "
+          << exception_slot << "U, " << result_slot << "U);\n";
+      out << "          if (next_exception.has_value()) "
+             "pending_exception = std::move(next_exception);\n";
+      out << "        } catch (const NativeThrown &replacement) { "
+             "pending_throw = replacement; }\n";
+      out << "        catch (const NativeNonlocalReturn &replacement) { "
+             "pending_return = replacement; }\n";
+      out << "        continue;\n";
+      out << "      }\n";
+    }
+    out << "    pending_exception.emplace(std::move(raised)); break;\n";
     out << "  }\n";
   } else {
     out << "  native_bailout();\n";
+  }
+  if (returns_errors) {
+    if (!owns_handlers) out << "  handle_exception:\n";
+    out << "  if (!args.failure) throw std::move(*pending_exception);\n";
+    if (needs_handler_frame)
+      out << "  if (handler_seed) native_merge_handler_frame(*handler_seed, frame);\n";
+    out << "  native_append_trace_frame(*pending_exception, " << code.code_id
+        << "U, frame.pc);\n"
+           "  *args.failure = std::move(pending_exception);\n"
+           "  return NativeValue::nullv();\n";
   }
   emit_outer_catches();
   out << "  native_bailout(\"fell through native code\");\n";
@@ -8390,7 +8643,9 @@ void emit_native_cpp_fault_print(std::ostream &out) {
          "native_value_to_display_string(error.message);\n";
   out << "      std::cerr << error_name << \": \" << message << \"\\n\";\n";
   out << "      std::cerr << error_name << \": \" << message;\n";
-  out << "      for (const NativeTraceFrame &frame : raised.trace) {\n";
+  out << "      for (const NativeTraceFrame &point : raised.trace) {\n";
+  out << "        const NativeTraceFrame frame = point.deferred ? "
+         "native_trace_frame(point.code_id, point.pc) : point;\n";
   out << "        std::cerr << \"\\n  at c\" << frame.code_id << \":\" "
          "<< frame.pc;\n";
   out << "        if (!frame.file.empty()) {\n";
@@ -9152,6 +9407,7 @@ build_native_cpp_plan(const RunnableModuleArtifact &artifact,
   out << "#include <cctype>\n";
   out << "#include <cmath>\n";
   out << "#include <condition_variable>\n";
+  out << "#include <cstddef>\n";
   out << "#include <cstdint>\n";
   out << "#include <cstdio>\n";
   out << "#include <cstdlib>\n";
@@ -9167,6 +9423,7 @@ build_native_cpp_plan(const RunnableModuleArtifact &artifact,
   out << "#include <iostream>\n";
   out << "#include <limits>\n";
   out << "#include <memory>\n";
+  out << "#include <new>\n";
   out << "#include <mutex>\n";
   out << "#include <optional>\n";
   out << "#include <charconv>\n";
@@ -9480,10 +9737,14 @@ private:
   std::size_t size_;
 };
 )SPUTNIKPP";
+  out << "struct NativeRaised;\nusing NativeFailure = std::optional<NativeRaised>;\n";
   out << "class NativeArgsView {\n";
   out << "public:\n";
   out << "  using const_iterator = const NativeValue *;\n";
   out << "  NativeArgsView() = default;\n";
+  out << "  NativeFailure *failure = nullptr;\n";
+  out << "  NativeArgsView returning_errors(NativeFailure *sink) const noexcept { "
+         "auto view = *this; view.failure = sink; return view; }\n";
   out << "  NativeArgsView(std::initializer_list<NativeValue> values) "
          "noexcept\n";
   out << "      : data_(values.begin()), size_(values.size()) {}\n";
@@ -9537,7 +9798,9 @@ private:
   out << "struct NativeTraceFrame { "
          "std::uint32_t code_id = 0; std::uint32_t pc = 0; "
          "std::string file; std::uint32_t line = 0; "
-         "std::uint32_t column = 0; };\n";
+         "std::uint32_t column = 0; bool deferred = false; };\n";
+  out << "static SPUTNIK_NATIVE_COLD NativeTraceFrame native_trace_frame("
+         "std::uint32_t code_id, std::uint32_t pc);\n";
   out << "struct NativeRaised { NativeValue exception; "
          "std::vector<NativeTraceFrame> trace; };\n";
   out << "struct NativeThrown { NativeValue tag; NativeValue value; "
@@ -9558,6 +9821,8 @@ private:
   out << "struct NativeRcHeader {\n";
   out << "  std::atomic<std::uint32_t> rc{1};\n";
   out << "  std::atomic<std::uint8_t> cycle_tracked{0};\n";
+  // Zero for ordinary allocations. Copies get their own storage and offset.
+  out << "  std::uint16_t batch_offset = 0;\n";
   out << "  NativeRcHeader() = default;\n";
   out << "  NativeRcHeader(const NativeRcHeader &) "
          ": rc(1), cycle_tracked(0) {}\n";
@@ -9696,6 +9961,7 @@ private:
   out << "  std::string text;\n";
   out << "  NativeHeapString() = default;\n";
   out << "  explicit NativeHeapString(std::string t) : text(std::move(t)) {}\n";
+  out << "  NativeHeapString(const char *data, std::size_t size) : text(data, size) {}\n";
   out << "  SPUTNIK_NATIVE_POOL_NEW\n";
   out << "};\n";
   out << "struct NativeAtomic : NativeRcHeader {\n";
@@ -10469,6 +10735,70 @@ SPUTNIK_NATIVE_ALWAYS_INLINE NativeValue &NativeValue::operator=(NativeValue &&o
   return *this;
 }
 SPUTNIK_NATIVE_ALWAYS_INLINE NativeValue::~NativeValue() { destroy(); }
+
+// String tables create many payloads together. Allocate their shells in
+// bounded blocks, with independent object lifetimes inside each block.
+// The last owner can release a payload on any native worker.
+template <class T>
+class NativePayloadBatch {
+  static constexpr std::size_t block_bytes = 256;
+  static constexpr std::size_t capacity =
+      (block_bytes - std::max(sizeof(std::atomic<std::size_t>), alignof(T))) / sizeof(T);
+  struct Block {
+    // One reference per slot and one for the builder. Sealing the block
+    // releases the unused slots and the builder's reference in one step.
+    std::atomic<std::size_t> refs{capacity + 1};
+    alignas(T) unsigned char storage[capacity][sizeof(T)];
+
+    void release(std::size_t n) noexcept {
+      if (refs.fetch_sub(n, std::memory_order_acq_rel) == n) delete this;
+    }
+  };
+  static_assert(capacity > 0 && sizeof(Block) <= block_bytes && block_bytes <= UINT16_MAX);
+  Block *block_ = nullptr;
+  std::size_t used_ = capacity;
+
+  void seal() noexcept {
+    if (auto *block = std::exchange(block_, nullptr)) {
+      block->release(capacity - used_ + 1);
+    }
+  }
+
+public:
+  NativePayloadBatch() = default;
+  NativePayloadBatch(const NativePayloadBatch &) = delete;
+  NativePayloadBatch &operator=(const NativePayloadBatch &) = delete;
+  ~NativePayloadBatch() { seal(); }
+
+  template <class... Args>
+  T *make(Args &&...args) {
+    if (used_ == capacity) {
+      seal();
+      block_ = new Block;
+      used_ = 0;
+    }
+    auto *payload = ::new (static_cast<void *>(block_->storage[used_]))
+        T(std::forward<Args>(args)...);
+    payload->batch_offset = static_cast<std::uint16_t>(
+        offsetof(Block, storage) + used_ * sizeof(T));
+    ++used_;
+    return payload;
+  }
+
+  static void destroy(T *object) noexcept {
+    if (object->batch_offset == 0) {
+      delete object;
+      return;
+    }
+    // Reconstruct the owning block's address without doing pointer arithmetic
+    // outside the payload's lifetime or object bounds.
+    auto *block = reinterpret_cast<Block *>(reinterpret_cast<std::uintptr_t>(object) -
+                                           object->batch_offset);
+    object->~T();
+    block->release(1);
+  }
+};
+
 static void native_value_delete_payload(NativeValue::Tag tag, void *payload) {
   native_untrack_payload(payload);
   switch (tag) {
@@ -10477,7 +10807,7 @@ static void native_value_delete_payload(NativeValue::Tag tag, void *payload) {
     case NativeValue::Tag::BigInt:
       delete static_cast<NativeBigInt *>(payload); return;
     case NativeValue::Tag::List:
-      delete static_cast<NativeList *>(payload); return;
+      NativePayloadBatch<NativeList>::destroy(static_cast<NativeList *>(payload)); return;
     case NativeValue::Tag::Tuple:
       delete static_cast<NativeTuple *>(payload); return;
     case NativeValue::Tag::Set:
@@ -10509,7 +10839,7 @@ static void native_value_delete_payload(NativeValue::Tag tag, void *payload) {
     case NativeValue::Tag::TimePeriod:
       delete static_cast<NativeTimePeriodBox *>(payload); return;
     case NativeValue::Tag::HeapString:
-      delete static_cast<NativeHeapString *>(payload); return;
+      NativePayloadBatch<NativeHeapString>::destroy(static_cast<NativeHeapString *>(payload)); return;
     case NativeValue::Tag::ErrorNamespace:
       delete static_cast<NativeHeapString *>(payload); return;
     case NativeValue::Tag::Atomic:
@@ -11737,7 +12067,7 @@ static void native_collect_finished_cycles() {
          "const NativeKeywordArgsView &kwargs, "
          "NativeValue block = NativeValue::nullv(), "
          "NativeUserCallSiteCache *call_site = nullptr, "
-         "std::uint32_t call_flags = 0U);\n\n";
+         "std::uint32_t call_flags = 0U, NativeFailure *sink = nullptr);\n\n";
   out << "static NativeValue native_special_send("
          "const NativeValue &receiver, const std::string &selector, "
          "const NativeArgsView &args, "
@@ -16699,9 +17029,15 @@ static NativeValue native_json_generate_value(const NativeValue &value, bool pre
   return NativeValue::heap_string(out);
 }
 
+// Keep only the preceding small object's immutable, distinct keys.
+struct NativeJsonKeys {
+  std::vector<NativeValue> keys;
+};
 class NativeJsonParser {
 public:
-  explicit NativeJsonParser(const std::string &text, bool strict = false, bool reject = false) : text_(text), strict_(strict), reject_(reject) {}
+  explicit NativeJsonParser(std::string_view text, bool strict = false, bool reject = false,
+                            NativeJsonKeys *keys = nullptr)
+      : text_(text), strict_(strict), reject_(reject), keys_(keys) {}
 
   NativeValue parse_document() {
     skip_ws();
@@ -16712,9 +17048,10 @@ public:
   }
 
 private:
-  const std::string &text_;
+  std::string_view text_;
   std::size_t pos_ = 0;
   bool strict_ = false, reject_ = false;
+  NativeJsonKeys *keys_;
   unsigned depth_ = 0;
 
   void skip_ws() {
@@ -16763,7 +17100,17 @@ private:
 
   std::string parse_string() {
     expect('"');
-    std::string out;
+    const auto start = pos_;
+    while (pos_ < text_.size()) {
+      const unsigned char c = static_cast<unsigned char>(text_[pos_]);
+      if (c == '"') {
+        ++pos_;
+        return std::string(text_.substr(start, pos_ - start - 1));
+      }
+      if (c == '\\' || c < 32) break;
+      ++pos_;
+    }
+    std::string out(text_.substr(start, pos_ - start));
     while (pos_ < text_.size()) {
       const char ch = text_[pos_++];
       if (ch == '"') return out;
@@ -16818,6 +17165,7 @@ private:
     std::vector<NativeValue> items;
     skip_ws();
     if (consume(']')) return NativeValue::list(std::move(items));
+    items.reserve(4);
     while (true) {
       items.push_back(parse_value());
       skip_ws();
@@ -16833,16 +17181,33 @@ private:
     std::unordered_set<std::string> keys;
     skip_ws();
     if (consume('}')) return NativeValue::map_entries(std::move(entries), strict_);
+    auto *shape = depth_ == 1 && !reject_ ? keys_ : nullptr;
+    bool matching = shape && !shape->keys.empty();
+    entries.reserve(matching ? shape->keys.size() : 4);
     while (true) {
-      skip_ws();
       auto text = parse_string();
       if (reject_ && !keys.insert(text).second) throw NativeBailout();
-      NativeValue key = NativeValue::heap_string(std::move(text));
       expect(':');
-      native_map_store(entries, std::move(key), parse_value(), strict_);
-      skip_ws();
+      auto value = parse_value();
+      const auto column = entries.size();
+      matching = matching && column < shape->keys.size() &&
+                 native_string_text(shape->keys[column]) == text;
+      if (matching) {
+        entries.emplace_back(shape->keys[column], std::move(value));
+      } else {
+        // Changed order and duplicates follow ordinary last-value semantics.
+        native_map_store(entries, NativeValue::heap_string(std::move(text)),
+                         std::move(value), strict_);
+      }
       if (consume('}')) break;
       expect(',');
+    }
+    if (shape && !matching && entries.size() <= kNativeMapInlineNameIndexCapacity) {
+      shape->keys.clear();
+      for (const auto &entry : entries) {
+        if (native_string_text(entry.first).size() > 64) break;
+        shape->keys.push_back(entry.first);
+      }
     }
     return NativeValue::map_entries(std::move(entries), strict_);
   }
@@ -16897,7 +17262,7 @@ private:
       return NativeValue::integer(static_cast<std::int64_t>(magnitude));
       }
     }
-    const auto token = text_.substr(start, pos_ - start);
+    const std::string token(text_.substr(start, pos_ - start));
     return NativeValue::floating(std::strtod(token.c_str(), nullptr));
   }
 };
@@ -19234,15 +19599,42 @@ static NativeValue native_json_stream_parse_file(const NativeValue &path_value,
   if (!native_fs_read_allowed(path)) throw NativeBailout();
   std::ifstream input(path);
   if (!input) throw NativeBailout();
-  std::string line;
   std::int64_t count = 0;
-  while (std::getline(input, line)) {
-    if (line.empty()) continue;
-    NativeJsonParser parser(line);
-    const NativeValue row = parser.parse_document();
-    (void)sputnik_native_call_scoped_closure(block_value, {row});
+  NativeJsonKeys keys;
+  auto consume = [&](std::string_view line) {
+    if (line.find_first_not_of(" \t\r") == std::string_view::npos) return;
+    NativeValue row;
+    try {
+      row = NativeJsonParser(line, false, false, &keys).parse_document();
+    } catch (const NativeBailout &) {
+      throw NativeRaised{native_named_error("JsonParseError", "malformed JSON input")};
+    }
+    (void)sputnik_native_call_scoped_closure(block_value, {std::move(row)});
     ++count;
+  };
+  // Row values own their strings. Only lines spanning reads need a copy.
+  std::vector<char> buffer(65536);
+  std::string partial;
+  while (input) {
+    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    std::string_view chunk(buffer.data(), static_cast<std::size_t>(input.gcount()));
+    while (!chunk.empty()) {
+      const auto end = chunk.find('\n');
+      if (end == std::string_view::npos) {
+        partial.append(chunk);
+        break;
+      }
+      if (partial.empty()) consume(chunk.substr(0, end));
+      else {
+        partial.append(chunk.substr(0, end));
+        consume(partial);
+        partial.clear();
+      }
+      chunk.remove_prefix(end + 1);
+    }
   }
+  if (input.bad()) throw NativeRaised{native_named_error("IOError", "failed reading JSONL")};
+  if (!partial.empty()) consume(partial);
   return NativeValue::integer(count);
 }
 
@@ -21092,29 +21484,34 @@ static SPUTNIK_NATIVE_ALWAYS_INLINE NativeValue native_numeric_fast_cmp_int_rhs(
   }
   out << "  std::uint32_t trace_pc = 0U;\n";
   out << "  try {\n";
-  out << "  switch (code_id) {\n";
+  // A separate throwing call per code object makes the platform unwinder
+  // scan a large call-site table on every propagation. Select the body first
+  // so all direct entries share one call site, including sparse code ids.
+  out << "  using Body = NativeValue (*)(const NativeArgsView &, NativeClosure *, "
+         "NativeHandlerSeed *, std::uint32_t *);\n";
+  out << "  Body target = nullptr;\n  switch (code_id) {\n";
   for (std::uint32_t code_id : plan.native_code_ids) {
-    out << "  case " << code_id << ": return "
-        << native_cpp_function_name(code_id)
-        << "(args, current_closure, handler_seed, &trace_pc);\n";
+    out << "  case " << code_id << ": target = &"
+        << native_cpp_function_name(code_id) << "; break;\n";
   }
-  for (std::uint32_t code_id : plan.native_extension_code_ids) {
-    out << "  case " << code_id << ": return sputnik_native_extension_call("
-        << code_id
-        << ", args, native_closure_self(current_closure));\n";
+  if (!plan.native_extension_code_ids.empty()) {
+    for (std::uint32_t id : plan.native_extension_code_ids)
+      out << "  case " << id << ":\n";
+    out << "    return sputnik_native_extension_call(code_id, args, "
+           "native_closure_self(current_closure));\n";
   }
-  for (std::uint32_t code_id : plan.vm_callable_code_ids) {
-    out << "  case " << code_id
-        << ": if (handler_seed != nullptr) throw NativeBailout("
-           "\"VM bridge cannot carry handler state for c"
-        << code_id << "\"); "
-           "return sputnik_vm_fallback_call("
-        << code_id
-        << ", args, native_closure_self(current_closure));\n";
+  if (!plan.vm_callable_code_ids.empty()) {
+    for (std::uint32_t id : plan.vm_callable_code_ids)
+      out << "  case " << id << ":\n";
+    out << "    if (handler_seed != nullptr) throw NativeBailout("
+           "\"VM bridge cannot carry handler state for c\" + std::to_string(code_id));\n"
+           "    return sputnik_vm_fallback_call(code_id, args, "
+           "native_closure_self(current_closure));\n";
   }
   out << "  default: throw NativeBailout("
          "\"native dispatch has no code c\" + std::to_string(code_id));\n";
   out << "  }\n";
+  out << "  return target(args, current_closure, handler_seed, &trace_pc);\n";
   out << "  } catch (NativeRaised &raised) {\n";
   out << "    if (native_trace_at_dispatch(code_id)) "
          "native_append_trace_frame(raised, code_id, trace_pc);\n";
@@ -21567,7 +21964,7 @@ static SPUTNIK_NATIVE_ALWAYS_INLINE NativeValue native_numeric_fast_cmp_int_rhs(
       out << "      NativeClosure pattern = *invocation; pattern.code_id = "
           << clause.pattern_code_id << "U;\n";
       out << "      NativeValue matched = sputnik_native_call_code("
-          << clause.pattern_code_id << "U, args, &pattern);\n";
+          << clause.pattern_code_id << "U, args.returning_errors(nullptr), &pattern);\n";
       out << "      if (matched.tag != NativeValue::Tag::Bool) "
              "throw NativeRaised{native_named_error(\"VMError\", "
              "\"clause pattern probe did not return bool\")};\n";
@@ -21578,7 +21975,7 @@ static SPUTNIK_NATIVE_ALWAYS_INLINE NativeValue native_numeric_fast_cmp_int_rhs(
         out << "        NativeClosure guard = *invocation; guard.code_id = "
             << clause.guard_code_id << "U;\n";
         out << "        NativeValue accepted = sputnik_native_call_code("
-            << clause.guard_code_id << "U, args, &guard);\n";
+            << clause.guard_code_id << "U, args.returning_errors(nullptr), &guard);\n";
       }
       out << "        if (native_truthy(accepted)) {\n";
       out << "          NativeClosure body = *invocation; body.code_id = "
@@ -21645,13 +22042,14 @@ static SPUTNIK_NATIVE_ALWAYS_INLINE NativeValue native_numeric_fast_cmp_int_rhs(
   out << "  }\n";
   out << "  if (kind != " << sputnik::bytecode::kHandlerKindRescue
       << "U) throw NativeBailout();\n";
-  out << "  NativeValue result;\n";
+  out << "  NativeFailure failure;\n  NativeValue result;\n";
   out << "  try {\n";
   out << "    result = sputnik_native_call_code("
-         "handler_code_id, {}, &invocation, &seed);\n";
+         "handler_code_id, NativeArgsView{}.returning_errors(&failure), &invocation, &seed);\n";
   out << "  } catch (const NativeRaised &replacement) {\n";
   out << "    return replacement;\n";
   out << "  }\n";
+  out << "  if (failure) return failure;\n";
   out << "  write_reg(frame, result_slot, std::move(result));\n";
   out << "  return std::nullopt;\n";
   out << "}\n\n";
@@ -21705,7 +22103,7 @@ static SPUTNIK_NATIVE_ALWAYS_INLINE NativeValue native_numeric_fast_cmp_int_rhs(
   out << "    NativeShapedArgs shaped = native_shape_method_args("
          "invocation.code_id, args, kwargs, invocation.block, &invocation);\n";
   out << "    return sputnik_native_call_shaped_method("
-         "invocation.code_id, shaped, &invocation);\n";
+         "invocation.code_id, NativeArgsView(shaped).returning_errors(args.failure), &invocation);\n";
   out << "  }\n";
   out << "  if (kwargs.size() != 0U) throw NativeRaised{native_named_error("
          "\"TypeError\", \"block does not accept keyword arguments\")};\n";
@@ -21731,7 +22129,7 @@ static SPUTNIK_NATIVE_ALWAYS_INLINE NativeValue native_numeric_fast_cmp_int_rhs(
   out << "static NativeValue sputnik_native_call_scoped_closure(const NativeValue &value, const NativeArgsView &args) { return sputnik_native_call_closure_with_keywords(value, args, {}, NativeValue::nullv()); }\n";
   out << "static NativeValue sputnik_native_call_value("
          "const NativeValue &, const NativeArgsView &, "
-         "const NativeKeywordArgsView &, NativeValue);\n";
+         "const NativeKeywordArgsView &, NativeValue, NativeFailure * = nullptr);\n";
   out << R"SPUTNIKPP(static NativeValue native_print_impl(
     const NativeArgsView &args, const NativeKeywordArgsView &kwargs, NativeValue block) {
     if (block.tag != NativeValue::Tag::Null || kwargs.size() > 1U ||
@@ -21781,7 +22179,7 @@ static NativeValue native_call_print(const NativeArgsView &args,
   out << "static NativeValue sputnik_native_call_value("
          "const NativeValue &value, const NativeArgsView &args, "
          "const NativeKeywordArgsView &kwargs, "
-         "NativeValue block) {\n";
+         "NativeValue block, NativeFailure *sink) {\n";
   out << "  try {\n";
   out << "  if (value.tag == NativeValue::Tag::BigIntType) {\n"
          "    if (args.size() != 1U || !kwargs.empty() || block.tag != NativeValue::Tag::Null)\n"
@@ -21830,7 +22228,7 @@ static NativeValue native_call_print(const NativeArgsView &args,
          "return native_http_send(value, \"__call__\", args, kwargs, "
          "std::move(block));\n";
   out << "  return sputnik_native_call_closure_with_keywords("
-         "value, args, kwargs, std::move(block));\n";
+         "value, args.returning_errors(sink), kwargs, std::move(block));\n";
   out << "  } catch (const NativeBailout &bailout) {\n";
   out << "    NativeClosure *closure = value.tag == NativeValue::Tag::Closure "
          "? as_closure(value) : nullptr;\n";
@@ -24676,7 +25074,7 @@ static std::string native_named_callable_type_name(
          "const NativeArgsView &args_input, "
          "const NativeKeywordArgsView &kwargs, "
          "NativeValue block, NativeUserCallSiteCache *call_site, "
-         "std::uint32_t call_flags) {\n";
+         "std::uint32_t call_flags, NativeFailure *sink) {\n";
   out << R"SPUTNIKPP(  std::string super_selector;
   std::vector<NativeValue> super_args;
   NativeArgsView args = args_input;
@@ -24721,7 +25119,7 @@ static std::string native_named_callable_type_name(
          "\"method `\" + selector + \"` is not bare-callable: it requires "
          "arguments; use `\" + selector + \"(...)`\")};\n";
   out << "    }\n";
-  out << "    return sputnik_native_call_value(*member, args, kwargs, block);\n";
+  out << "    return sputnik_native_call_value(*member, args, kwargs, block, sink);\n";
   out << "  }\n";
   out << "  const bool class_side = receiver.tag == NativeValue::Tag::Class;\n";
   if (!plan.native_extension_code_ids.empty()) {
@@ -24783,7 +25181,7 @@ static std::string native_named_callable_type_name(
          "method.code_id, args, kwargs, block, &invocation);\n";
   out << "    if (method.has_auto_assigns) "
          "native_apply_auto_assigns(method.code_id, self, shaped);\n";
-  out << "    return sputnik_native_call_shaped_method(method.code_id, shaped, "
+  out << "    return sputnik_native_call_shaped_method(method.code_id, NativeArgsView(shaped).returning_errors(args.failure), "
          "&invocation);\n";
   out << "  };\n";
   out << "  if (!class_side && (selector == \"copy\" || "
@@ -24952,7 +25350,7 @@ static std::string native_named_callable_type_name(
   out << "    if (const auto symbol = native_attr_reader_symbol(method->code_id); "
          "symbol.has_value()) return native_load_ivar(receiver, *symbol);\n";
   out << "  }\n";
-  out << "  NativeValue result = invoke(*method, receiver);\n";
+  out << "  args.failure = sink;\n  NativeValue result = invoke(*method, receiver);\n";
   out << "  return property_assignment && !args.empty() ? *args.begin() "
          ": result;\n";
   out << "}\n\n";
@@ -25277,12 +25675,12 @@ static std::string native_named_callable_type_name(
   out << "template <typename Signal>\n";
   out << "static SPUTNIK_NATIVE_COLD void native_append_trace_frame("
          "Signal &raised, std::uint32_t code_id, std::uint32_t pc) {\n";
-  out << "  raised.trace.push_back(native_trace_frame(code_id, pc));\n";
+  out << "  raised.trace.push_back({code_id, pc, {}, 0U, 0U, true});\n";
   out << "}\n\n";
   for (const sputnik::bytecode::BcCode &code : module.code_objects) {
     if (plan.native_code_ids.find(code.code_id) != plan.native_code_ids.end()) {
       out << emit_native_cpp_code_function(
-          module, code, direct_chars_each_block_code_ids);
+          plan, module, code, direct_chars_each_block_code_ids);
     }
   }
   out << "static std::vector<std::uint8_t> embedded_bytecode() {\n";
@@ -26073,39 +26471,47 @@ static SputnikValue sputnik_native_ext_make_list(void *opaque,
   return state->push(NativeValue::list(std::move(values)));
 }
 static SputnikValue sputnik_native_ext_make_str_table(void *opaque,
-    const SputnikStrView *fields, std::size_t,
+    const SputnikStrView *fields, std::size_t field_count,
     const std::size_t *row_ends, std::size_t row_count) {
   auto *state = sputnik_native_ext_state(opaque);
+  NativePayloadBatch<NativeList> lists;
+  NativePayloadBatch<NativeHeapString> strings;
+  const bool batch_lists = row_count >= 16;
+  const bool batch_strings = field_count >= 32;
   std::vector<NativeValue> rows;
-  std::vector<NativeValue> cached(64);
-  std::vector<SputnikStrView> previous_fields(64);
-  std::vector<unsigned char> cached_fields(64, 0);
+  struct CachedField {
+    const NativeValue *value = nullptr;
+    std::string_view text;
+  };
+  std::array<CachedField, 64> cached;
   rows.reserve(row_count);
   std::size_t first = 0;
   for (std::size_t row = 0; row < row_count; ++row) {
-    std::vector<NativeValue> values;
-    values.reserve(row_ends[row] - first);
+    auto &owned_row = rows.emplace_back();
+    auto *list = batch_lists ? lists.make() : new NativeList;
+    owned_row.heap_value = list;
+    owned_row.tag = NativeValue::Tag::List;
+    auto &values = list->items;
+    const auto end = row_ends[row];
+    values.reserve(end - first);
     std::size_t column = 0;
-    for (; first < row_ends[row]; ++first) {
+    for (; first < end; ++first, ++column) {
       const auto &field = fields[first];
-      const bool cacheable = column < cached.size() && field.len <= 64;
-      if (cacheable && cached_fields[column] &&
-          previous_fields[column].len == field.len &&
-          std::string_view(previous_fields[column].ptr ? previous_fields[column].ptr : "", field.len) ==
-              std::string_view(field.ptr ? field.ptr : "", field.len)) {
-        values.push_back(cached[column]);
-      } else {
-        values.push_back(NativeValue::heap_string(
-            std::string(field.ptr ? field.ptr : "", field.len)));
-        if (cacheable) {
-          previous_fields[column] = field;
-          cached[column] = values.back();
-          cached_fields[column] = 1;
-        }
+      const std::string_view text{field.ptr ? field.ptr : "", field.len};
+      auto *last = column < cached.size() && field.len <= 64 ? &cached[column] : nullptr;
+      if (last && last->value && last->text == text) {
+        values.push_back(*last->value);
+        continue;
       }
-      ++column;
+      auto &value = values.emplace_back();
+      value.heap_value = batch_strings ? strings.make(text.data(), text.size())
+                                       : new NativeHeapString(text.data(), text.size());
+      value.tag = NativeValue::Tag::HeapString;
+      if (last) {
+        // Each row reserves its final size before the first entry.
+        *last = {&value, text};
+      }
     }
-    rows.push_back(NativeValue::list(std::move(values)));
   }
   return state->push(NativeValue::list(std::move(rows)));
 }

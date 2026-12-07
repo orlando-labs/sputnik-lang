@@ -1186,6 +1186,11 @@ test-native-throw: $(BUILD_DIR)/sputnik
 	python3 tests/native_throw_test.py $(BUILD_DIR)/sputnik
 test: test-native-throw
 
+.PHONY: test-native-row-stream
+test-native-row-stream: $(BUILD_DIR)/sputnik
+	python3 tests/native_row_stream_test.py $(BUILD_DIR)/sputnik
+test: test-native-row-stream
+
 .PHONY: test-effect-iteration
 test: test-effect-iteration
 test-effect-iteration: $(BUILD_DIR)/sputnik

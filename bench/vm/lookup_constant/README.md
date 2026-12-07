@@ -1,10 +1,10 @@
 # LOOKUP_CONST benchmark
 
 The provider's `LookupProbe.qualified` method reads its module's exported
-function on each iteration. Its bytecode contains
+function with `&answer` on each iteration. Its bytecode contains
 `LOOKUP_CONST bench.vm.lookup_constant.provider.answer`; the function retains
 its real captured module state. The other methods read a local function,
-an Sputnik class, a builtin type, an error class, and the task module.
+a Sputnik class, a builtin type, an error class, and the task module.
 
 Each method uses the same while loop. The block and method calls occur once
 per timed batch, outside the inner loop. Results and captured state are checked

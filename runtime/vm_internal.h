@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bytecode/format.h"
+#include "bytecode/row_block.h"
 #include "runtime/heap.h"
 #include "runtime/value.h"
 #include "runtime/watch.h"
@@ -260,6 +261,7 @@ struct QuickCode {
   std::vector<std::uint32_t> forward_arg_regs;
   std::unique_ptr<UnaryForward> unary_forward;
   bool inline_integer_body = false;
+  std::unique_ptr<bytecode::RowBlock> row_block;
   bool inline_value_body = false;
   bool indexed_adapter = false;
 };

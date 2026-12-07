@@ -53,9 +53,10 @@ equivalence test. Calls/collections reports `cpp-generic`: mutable heap arrays
 of variant values with checked type and index reads. Its callees remain typed
 C++ functions, making it a representation control.
 
-For arithmetic and full JSON, `--timing body --body-iterations 5` generates
-instrumented entries in the selected build directory. One in-process warmup
-precedes the timed batch. The report retains full process wall and adds body
+For `arithmetic`, `calls-collections` and `json-full-api`, the option
+`--timing body --body-iterations 5` generates instrumented entries in the
+selected build directory. One in-process warmup precedes the timed batch.
+The report retains full process wall and adds body
 time per invocation and time outside the batch. Outside-body time includes
 the warmup, runtime/import/module initialization, reporting and teardown; it
 must not be labelled pure startup. C++ uses an opaque function pointer and Rust

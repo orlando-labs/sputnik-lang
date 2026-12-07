@@ -836,12 +836,13 @@ struct Parser {
       ++pos;
       return call.make_list(std::move(items));
     }
+    items.reserve(4);
     while (true) {
-      const Value item = parse_value(depth + 1, ok);
+      Value item = parse_value(depth + 1, ok);
       if (!*ok) {
         return Value::null();
       }
-      items.push_back(item);
+      items.push_back(std::move(item));
       skip_ws();
       if (pos >= src.size()) {
         *ok = fail("unterminated array");
@@ -869,6 +870,7 @@ struct Parser {
       ++pos;
       return call.make_object(std::move(entries), strict_maps);
     }
+    entries.reserve(4);
     while (true) {
       skip_ws();
       if (pos >= src.size() || src[pos] != '"') {
@@ -890,11 +892,11 @@ struct Parser {
         return Value::null();
       }
       ++pos;
-      const Value value = parse_value(depth + 1, ok);
+      Value value = parse_value(depth + 1, ok);
       if (!*ok) {
         return Value::null();
       }
-      entries.emplace_back(std::move(key), value);
+      entries.emplace_back(std::move(key), std::move(value));
       skip_ws();
       if (pos >= src.size()) {
         *ok = fail("unterminated object");

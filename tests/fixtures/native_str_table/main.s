@@ -4,6 +4,24 @@ native def table(mode as Int) from "table_make"
 native def visit(rows, keys, snapshot, callback) from "table_visit"
 def check(value): raise ValueError("string table ABI regression") unless value
 
+def check_field(field, letter):
+  check(field == letter + Hex.decode("00").to_str + letter * 46)
+
+def check_table_lifetime():
+  table_rows = table(8)
+  row = table_rows[33]
+  field = table_rows[96][0]
+  table_rows.clear!
+  check_field(row[0], "h")
+  check_field(field, "s")
+  row.push!(row)
+  check_field(row[1][0], "h")
+  row.clear!
+  worker = task.spawn:
+    worker_rows = table(8)
+    worker_rows[65][0]
+  check_field(worker.wait(), "n")
+
 def main():
   rows = table(0)
   check(rows == [["abc", Hex.decode("610062").to_str], [], ["я", ""]])
@@ -15,6 +33,7 @@ def main():
   check(many.count == 4096 and many[0] == ["abc"] and many[-1] == ["abc"])
   many[0][0] = "own array"
   check(many[1] == ["abc"])
+  check_table_lifetime()
   [1, 2, 3, 4, 7].each |mode|:
     rejected = false
     try:

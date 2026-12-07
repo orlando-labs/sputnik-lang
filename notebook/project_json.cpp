@@ -1590,11 +1590,115 @@ static void validate_project_component_data_impl(const std::string &kind, const 
     if (type == "rect") {
       const auto w = number(shape, "width"), h = number(shape, "height");
       if (w <= 0 || h <= 0 || x + w > width || y + h > height) throw std::runtime_error("annotation rectangle exceeds the source image");
-    } else if (type != "point") throw std::runtime_error("annotation kind must be point or rect");
+    } else if (type == "polygon") {
+      const auto &vertices = require_array(require_member(shape, "points", "polygon"), "polygon.points");
+      if (vertices.size() < 3 || vertices.size() > 512) throw std::runtime_error("annotation polygon requires 3 to 512 vertices");
+      std::vector<std::pair<double, double>> points;
+      std::set<std::pair<double, double>> unique;
+      double left = width, top = height, right = 0, bottom = 0, area = 0;
+      for (const auto &vertex : vertices) {
+        require_object(vertex, "polygon vertex");
+        const auto px = number(vertex, "x"), py = number(vertex, "y");
+        if (px < 0 || py < 0 || px > width || py > height || !unique.emplace(px, py).second)
+          throw std::runtime_error("polygon vertices must be distinct and inside the source image");
+        points.emplace_back(px, py);
+        left = std::min(left, px); top = std::min(top, py); right = std::max(right, px); bottom = std::max(bottom, py);
+      }
+      auto cross = [](const auto &a, const auto &b, const auto &c) { return (b.first-a.first)*(c.second-a.second)-(b.second-a.second)*(c.first-a.first); };
+      auto on_segment = [&](const auto &a, const auto &b, const auto &p) {
+        return cross(a,b,p) == 0 && p.first >= std::min(a.first,b.first) && p.first <= std::max(a.first,b.first) && p.second >= std::min(a.second,b.second) && p.second <= std::max(a.second,b.second);
+      };
+      for (std::size_t i = 0; i < points.size(); ++i) {
+        const auto &a = points[i], &b = points[(i+1)%points.size()];
+        area += a.first*b.second-b.first*a.second;
+        // Adjacent edges may share their endpoint, but may not double back.
+        const auto &previous = points[(i+points.size()-1)%points.size()];
+        if (cross(previous,a,b) == 0 && ((previous.first-a.first)*(b.first-a.first)+(previous.second-a.second)*(b.second-a.second)) > 0)
+          throw std::runtime_error("polygon edges must not overlap");
+        for (std::size_t j = i+2; j < points.size(); ++j) {
+          if (i == 0 && j+1 == points.size()) continue;
+          const auto &c = points[j], &d = points[(j+1)%points.size()];
+          if ((cross(a,b,c)*cross(a,b,d) < 0 && cross(c,d,a)*cross(c,d,b) < 0) || on_segment(a,b,c) || on_segment(a,b,d) || on_segment(c,d,a) || on_segment(c,d,b))
+            throw std::runtime_error("polygon edges must not intersect");
+        }
+      }
+      if (area == 0 || x != left || y != top || number(shape, "width") != right-left || number(shape, "height") != bottom-top)
+        throw std::runtime_error("annotation polygon requires nonzero area and matching bounds");
+    } else if (type != "point") throw std::runtime_error("annotation kind must be point, rect or polygon");
+  }
+  // The root remains the last accepted frame for existing consumers. Other
+  // frames are independent, flat version1 documents keyed by their asset hash.
+  if (const auto frames = find_member(root, "frames")) {
+    const auto &items = require_array(*frames, "annotation frames");
+    if (items.size() > 63) throw std::runtime_error("annotations exceed 64 image samples");
+    std::set<std::string> assets{require_string(require_member(root, "asset", "annotations"), "asset")};
+    for (const auto &frame : items) {
+      require_object(frame, "annotation frame");
+      if (find_member(frame, "frames")) throw std::runtime_error("annotation frames must not be nested");
+      const auto data = raw_json(json, frame);
+      validate_project_component_data_impl(kind, data, whole_image_pixels);
+      if (require_string(require_member(frame, "channel", "frame"), "channel") != channel ||
+          !assets.insert(require_string(require_member(frame, "asset", "frame"), "asset")).second)
+        throw std::runtime_error("annotation samples need distinct assets in the same image channel");
+    }
   }
 }
 void validate_project_component_data(const std::string &kind, const std::string &json) {
   validate_project_component_data_impl(kind, json, true);
+}
+static std::string annotation_frame_json(const std::string &json, const JsonValue &root) {
+  std::string out = "{";
+  for (const auto &[key, value] : root.object) {
+    if (key == "frames") continue;
+    if (out.size() > 1) out += ",";
+    out += serialize_project_input_value(key) + ":" + raw_json(json, value);
+  }
+  return out + "}";
+}
+static std::vector<std::string> annotation_frames(const std::string &json) {
+  if (json == "null" || json.empty()) return {};
+  validate_project_component_data_impl("annotations", json, false);
+  const auto root = JsonParser(json, 512U * 1024U).parse();
+  std::vector<std::string> out;
+  if (const auto frames = find_member(root, "frames"))
+    for (const auto &frame : require_array(*frames, "frames")) out.push_back(raw_json(json, frame));
+  out.push_back(annotation_frame_json(json, root));
+  return out;
+}
+static std::string annotation_collection_json(std::vector<std::string> frames) {
+  if (frames.empty()) return "null";
+  auto out = std::move(frames.back()); frames.pop_back();
+  if (frames.empty()) return out;
+  out.pop_back(); out += ",\"frames\":[";
+  for (std::size_t i = 0; i < frames.size(); ++i) { if (i) out += ","; out += frames[i]; }
+  out += "]}";
+  validate_project_component_data_impl("annotations", out, false);
+  return out;
+}
+std::string merge_project_image_annotations(const std::string &previous, const std::string &current) {
+  if (current == "null") return "null";
+  validate_project_component_data("annotations", current);
+  const auto root = JsonParser(current, 512U * 1024U).parse();
+  if (find_member(root, "frames")) throw std::runtime_error("edit one image sample at a time");
+  const auto asset = require_string(require_member(root, "asset", "annotations"), "asset");
+  const auto channel = require_string(require_member(root, "channel", "annotations"), "channel");
+  auto frames = annotation_frames(previous);
+  frames.erase(std::remove_if(frames.begin(), frames.end(), [&](const auto &data) {
+    const auto frame = JsonParser(data, 512U * 1024U).parse();
+    return require_string(require_member(frame, "asset", "frame"), "asset") == asset ||
+           require_string(require_member(frame, "channel", "frame"), "channel") != channel;
+  }), frames.end());
+  frames.push_back(current);
+  return annotation_collection_json(std::move(frames));
+}
+std::string retain_project_image_annotations(const std::string &json, const std::vector<std::string> &assets) {
+  auto frames = annotation_frames(json);
+  frames.erase(std::remove_if(frames.begin(), frames.end(), [&](const auto &data) {
+    const auto root = JsonParser(data, 512U * 1024U).parse();
+    const auto asset = require_string(require_member(root, "asset", "frame"), "asset");
+    return std::find(assets.begin(), assets.end(), asset) == assets.end();
+  }), frames.end());
+  return annotation_collection_json(std::move(frames));
 }
 ProjectComponentDataSource project_component_data_source(const std::string &kind, const std::string &json) {
   // Source identity is also needed to replace images carrying a legacy draft.

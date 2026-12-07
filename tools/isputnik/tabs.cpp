@@ -746,8 +746,9 @@ void ProjectTabs::edit_images(const sputnik::notebook::ProjectImageEdit &edit) {
     assets.push_back({path, image.caption});
   }
   if (const auto annotations = component->extra.find("annotations"); annotations != component->extra.end() && annotations->second != "null") {
-    const auto source = sputnik::notebook::project_component_data_source("annotations", annotations->second);
-    if (std::none_of(edit.images.begin(), edit.images.end(), [&](const auto &image) { return sputnik::runtime::notebook_asset_id(image.bytes) == source.identity; })) component->extra["annotations"] = "null";
+    std::vector<std::string> identities;
+    for (const auto &image : edit.images) identities.push_back(sputnik::runtime::notebook_asset_id(image.bytes));
+    component->extra["annotations"] = sputnik::notebook::retain_project_image_annotations(annotations->second, identities);
   }
   component->extra["image_items"] = sputnik::notebook::serialize_project_image_assets(assets);
   component->extra["image_series_caption"] = sputnik::notebook::serialize_project_input_value(edit.caption);
@@ -852,7 +853,10 @@ void ProjectTabs::edit_component_data(const sputnik::notebook::ProjectComponentD
     }
     if (!current) throw std::runtime_error("source changed; select or annotate the current snapshot again");
   }
-  component->extra[edit.kind] = edit.json;
+  if (edit.kind == "annotations") {
+    const auto old = component->extra.find(edit.kind);
+    component->extra[edit.kind] = sputnik::notebook::merge_project_image_annotations(old == component->extra.end() ? "null" : old->second, edit.json);
+  } else component->extra[edit.kind] = edit.json;
   const auto key = sputnik::runtime::notebook_component_data_key(edit.kind, channel);
   save_board(board);
   for (const auto &tab : tabs_) invalidate_project_input_changes(&tab->session, {key});

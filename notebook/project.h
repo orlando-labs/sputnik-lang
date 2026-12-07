@@ -222,6 +222,8 @@ struct ProjectComponentDataEdit { std::string board, component, kind, json; };
 ProjectComponentDataEdit parse_project_component_data_edit(const std::string &);
 std::string project_component_data_channel(const ProjectComponent &, const std::string &kind);
 void validate_project_component_data(const std::string &kind, const std::string &json);
+std::string merge_project_image_annotations(const std::string &previous, const std::string &current);
+std::string retain_project_image_annotations(const std::string &json, const std::vector<std::string> &assets);
 void validate_project_annotation_data(const ProjectComponent &, const std::string &kind, const std::string &json);
 
 struct ProjectAudioEdit {

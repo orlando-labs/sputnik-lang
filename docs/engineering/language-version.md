@@ -1,6 +1,6 @@
 # Language and VM version contract
 
-Sputnik is **1.1.3**. `runtime/version.h` is the single source of its SemVer
+Sputnik is **1.1.4**. `runtime/version.h` is the single source of its SemVer
 major, minor and patch components. The compiler, VM, standard library contract
 and native extension interface share this release identity. A breaking change
 to any of them requires a major release; compatible additions use minor releases,

@@ -124,8 +124,8 @@ explicit --allow-native and, for source variants, --build-from-source.
 
 The exact source revision and release identity are in release-revision.txt and
 release-version.txt. Bundled library notices are in licenses/; corresponding
-macOS third-party sources are published alongside Notebook 0.4.2 at
-https://sputnik-lang.online/downloads/notebook/0.4.2/third-party-sources.tar.gz.
+macOS third-party sources are published alongside Notebook 0.4.3 at
+https://sputnik-lang.online/downloads/notebook/0.4.3/third-party-sources.tar.gz.
 EOF
 cp "$root/docs/releases/$version.md" "$output/release-notes.md"
 cp "$stage/README.md" "$output/README.md"
